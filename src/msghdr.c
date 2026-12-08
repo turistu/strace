@@ -298,6 +298,7 @@ print_cmsg_type_data(struct tcb *tcp, const int cmsg_level, const int cmsg_type,
 	if (!cmsg_data_printed && data_len) {
 		tprint_struct_next();
 		tprints_field_name("cmsg_data");
+		tprints_object_type("bytes");
 		print_quoted_string(cmsg_data, data_len, QUOTE_FORCE_HEX);
 	}
 }
@@ -398,9 +399,12 @@ decode_msg_control(struct tcb *const tcp, const kernel_ulong_t addr,
 	}
 	if (buf_len) {
 		tprint_array_next();
-		tprint_more_data_follows();
-		printaddr_comment(addr + (control_len - buf_len));
-	} else if (control_len < in_control_len) {
+		print_quoted_string(buf + (control_len - buf_len),
+				    MIN(buf_len, max_strlen), QUOTE_FORCE_HEX);
+		if (buf_len > max_strlen)
+			tprint_more_data_follows();
+	}
+	if (control_len < in_control_len) {
 		tprint_array_next();
 		tprint_more_data_follows();
 	}
@@ -430,8 +434,10 @@ iov_decode_netlink(struct tcb *tcp, kernel_ulong_t addr, kernel_ulong_t size,
 
 		const bool has_more = (size > consumed);
 		const bool can_advance = addr && addr + consumed >= addr;
-		if (has_more && can_advance)
+		if (has_more && can_advance) {
 			tprint_array_begin();
+			tprint_object_begin();
+		}
 
 		printstr_ex(tcp, addr, consumed, QUOTE_FORCE_HEX);
 
@@ -441,12 +447,13 @@ iov_decode_netlink(struct tcb *tcp, kernel_ulong_t addr, kernel_ulong_t size,
 			ctx->pending_len = DECODE_NETLINK_FRAMING_UNKNOWN;
 			return;
 		}
-		tprint_array_next();
+		tprint_array_element_next();
 
 		addr += consumed;
 		size -= consumed;
 		ctx->pending_len = decode_netlink(tcp, ctx->fd, addr, size);
 
+		tprint_object_end();
 		tprint_array_end();
 		return;
 	}

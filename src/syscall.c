@@ -13,6 +13,7 @@
  */
 
 #include "defs.h"
+#include "color.h"
 #include "filter_seccomp.h"
 #include "get_personality.h"
 #include "mmap_notify.h"
@@ -445,17 +446,8 @@ print_sysret_retval(kernel_ulong_t ret)
 static void
 print_sysret_errno(unsigned long u_error, const char *err_long)
 {
-	const char *err_short = err_name(u_error);
-
-	if (err_short) {
-		tprints_sysret_next("error");
-		tprints_string(err_short);
-		tprints_sysret_string("strerror",
-				      err_long ?: strerror(u_error));
-	} else {
-		tprints_sysret_next("strerror");
-		tprintf_string("(errno %lu)", u_error);
-	}
+	tprint_sysret_errno(u_error, err_name(u_error),
+			    err_long ?: strerror(u_error));
 }
 
 static long get_regs(struct tcb *);
@@ -689,7 +681,8 @@ syscall_entering_trace(struct tcb *tcp, unsigned int *sig)
 	printleader(tcp);
 	tprints_arg_begin(tcp_sysent(tcp)->sys_name);
 	int res = raw(tcp) ? printargs(tcp) : tcp_sysent(tcp)->sys_func(tcp);
-	STRACE_PRINT_COLOR_SEQ(COLOR_RESET);
+	/* The line may be incomplete, but its color must not leak. */
+	tprint_color_seq(COLOR_RESET);
 	fflush(tcp->outf);
 	return res;
 }
@@ -806,6 +799,13 @@ print_erestart(unsigned long u_error, const char *err_long)
 	print_sysret_errno(u_error, err_long);
 }
 
+static void
+print_syscall_duration(struct tcb *tcp, struct timespec *ts)
+{
+	ts_sub(ts, ts, &tcp->etime);
+	tprint_syscall_duration(ts->tv_sec, ts->tv_nsec);
+}
+
 int
 syscall_exiting_trace(struct tcb *tcp, struct timespec *ts, int res)
 {
@@ -840,6 +840,7 @@ syscall_exiting_trace(struct tcb *tcp, struct timespec *ts, int res)
 			tprints_sysret_next("return");
 			tprints_string("<unavailable>");
 			tprint_sysret_end();
+			tprint_event_end();
 			tprint_newline();
 			if (status_filtering)
 				strace_close_memstream(tcp, publish);
@@ -1049,21 +1050,14 @@ syscall_exiting_trace(struct tcb *tcp, struct timespec *ts, int res)
 	}
 	if ((sys_res & RVAL_STR) && tcp->auxstr)
 		tprints_sysret_string("retstr", tcp->auxstr);
-	print_injected_note(tcp);
-	if (Tflag) {
-		tprints_sysret_next("time");
-		tprint_associated_info_begin();
-		ts_sub(ts, ts, &tcp->etime);
-		PRINT_VAL_D(ts->tv_sec);
-		if (Tflag_width) {
-			tprintf_string(".%0*ld", Tflag_width,
-				       (long) ts->tv_nsec / Tflag_scale);
-		}
-		tprint_associated_info_end();
-	}
+	/* The injection note and duration belong to the enclosing event. */
 	tprint_sysret_end();
-	tprint_newline();
+	print_injected_note(tcp);
+	if (Tflag)
+		print_syscall_duration(tcp, ts);
+	tprint_syscall_exit_line_end();
 	dumpio(tcp);
+	tprint_syscall_exit_event_end();
 	line_ended();
 
 #ifdef ENABLE_STACKTRACE

@@ -11,82 +11,25 @@
 
 # include "gcc_compat.h"
 # include "static_assert.h"
-# include <stdarg.h>
-# include <string.h>
-
-# ifdef IN_STRACE
-
-#  include "color.h"
-
-#  define STRACE_PRINTS(s_) tprints_string(s_)
-#  define STRACE_PRINT_COLOR_SEQ(kind_) tprint_color_seq(kind_)
-
-/*
- * The printf-like function to use in header files
- * shared between strace and its tests.
- */
-#  define STRACE_PRINTF tprintf_string
-#  define STRACE_PRINTV(fmt_, args_) tvprintf(fmt_, args_)
-
-# else /* !IN_STRACE */
-
-#  include <stdio.h>
-
-#  define STRACE_PRINTS(s_) fputs((s_), stdout)
-
-/*
- * The printf-like function to use in header files
- * shared between strace and its tests.
- */
-#  define STRACE_PRINTF printf
-#  define STRACE_PRINTV(fmt_, args_) vprintf(fmt_, args_)
-
-#  define COLOR_ARGNAME 0
-#  define COLOR_ARGVAL 0
-#  define COLOR_CALL 0
-#  define COLOR_COMMENT 0
-#  define COLOR_CONST 0
-#  define COLOR_ERROR 0
-#  define COLOR_PUNCT 0
-#  define COLOR_RETVAL 0
-#  define COLOR_SYSCALL 0
-
-#  define COLOR_RESET 0
-
-#  define STRACE_PRINT_COLOR_SEQ(kind_) do { } while (0)
-
-#  define color_is_enabled 0
-
-# endif /* !IN_STRACE */
+# include <stddef.h>
 
 # define structured_output 0
 
-static inline void
-tprints_object_type(const char *type)
-{
-	(void) type;
-}
+/*
+ * Keep these declarations in the same order as the non-static
+ * definitions in print_fields.c.  When adding a printer, place it
+ * in the appropriate group there first.
+ */
 
-static inline void ATTRIBUTE_FORMAT((printf, 2, 3))
-tprintf_object_field_string(const char *field, const char *fmt, ...)
-{
-	va_list args;
-
-	(void) field;
-	va_start(args, fmt);
-	STRACE_PRINTV(fmt, args);
-	va_end(args);
-}
-
-static inline void
-tprint_object_begin(void)
-{
-}
-
-static inline void
-tprint_object_end(void)
-{
-}
+extern void tprints_object_type(const char *type);
+extern void tprintf_object_field_string(const char *field, const char *fmt, ...)
+	ATTRIBUTE_FORMAT((printf, 2, 3));
+extern void tprint_object_begin(void);
+extern void tprint_object_end(void);
+extern void tprint_type_const(void);
+extern void tprints_object_field_begin(const char *field);
+extern void tprint_object_field_end(void);
+extern void tprints_string_value(const char *str);
 
 extern void tprint_struct_begin(void);
 extern void tprint_struct_next(void);
@@ -96,9 +39,17 @@ extern void tprint_union_next(void);
 extern void tprint_union_end(void);
 extern void tprint_array_begin(void);
 extern void tprint_array_next(void);
+extern void tprint_array_element_next(void);
 extern void tprint_array_end(void);
+extern void tprint_array_element_fetch_failed(unsigned long long addr);
 extern void tprint_array_index_begin(void);
 extern void tprint_array_index_equal(void);
+extern void tprint_array_index_end(void);
+extern void tprint_list_begin(void);
+extern void tprint_list_element_begin(void);
+extern void tprint_list_element_end(void);
+extern void tprint_list_end(void);
+
 extern void tprints_syscall_name(const char *name);
 extern void tprints_arg_begin(const char *name);
 extern void tprint_arg_next(void);
@@ -110,6 +61,7 @@ extern void tprints_arg_next_name(const char *name);
 extern void tprints_fn_begin(const char *name);
 extern void tprint_fn_next(void);
 extern void tprint_fn_end(void);
+
 extern void tprint_bitset_begin(void);
 extern void tprint_bitset_next(void);
 extern void tprint_bitset_end(void);
@@ -125,74 +77,61 @@ extern void tprint_more_data_follows(void);
 extern void tprint_value_changed(void);
 extern void tprint_alternative_value(void);
 extern void tprint_unavailable(void);
+extern void tprint_shift_begin(void);
+extern void tprint_shift(void);
+extern void tprint_shift_end(void);
+extern void tprint_flags_begin(void);
 extern void tprint_flags_or(void);
+extern void tprint_flags_end(void);
+extern void tprint_plus(void);
+extern void tprint_space(void);
 extern void tprint_newline(void);
 extern void tprints_field_name(const char *name);
+
+/* Print a symbol already selected by the caller, regardless of xlat style. */
+extern void tprints_xlat_const(const char *str);
+extern void tprints_xlat_sym(const char *str);
+extern void tprints_xlat_dflt(const char *dflt);
+
+extern void tprint_rlim(unsigned long long lim, const char *str);
+extern void tprint_negated_begin(long long raw);
+extern void tprint_negated_end(void);
+extern void tprint_char(unsigned char c);
+extern void tprint_null(void);
+extern void tprint_addr(unsigned long long addr);
+extern void tprint_sun_path_abstract(void);
+extern int tprints_quoted_string(const char *str, unsigned int size,
+				 unsigned int style, const char *escape_chars);
+
 extern void tprint_sysret_begin(void);
 extern void tprints_sysret_next(const char *name);
 extern void tprints_sysret_string(const char *name, const char *str);
+extern void tprint_sysret_pseudo_rval(void);
+extern void tprint_sysret_interrupted(void);
+extern void tprint_sysret_errno(unsigned long u_error, const char *sym,
+				const char *str);
 extern void tprint_sysret_end(void);
 
-static inline void
-tprint_array_index_end(void)
-{
-}
+extern void tprint_syscall_duration(long long sec, long nsec);
+extern void tprint_event_end(void);
+extern void tprint_syscall_exit_line_end(void);
+extern void tprint_syscall_exit_event_end(void);
 
-static inline void
-tprint_shift_begin(void)
-{
-}
-
-static inline void
-tprint_shift_end(void)
-{
-}
-
-static inline void
-tprint_shift(void)
-{
-	STRACE_PRINTS("<<");
-}
-
-static inline void
-tprint_flags_begin(void)
-{
-}
-
-static inline void
-tprint_flags_end(void)
-{
-}
-
-static inline void
-tprint_plus(void)
-{
-	STRACE_PRINTS("+");
-}
-
-static inline void
-tprint_space(void)
-{
-	STRACE_PRINTS(" ");
-}
-
-static inline void
-tprint_null(void)
-{
-	STRACE_PRINTS("NULL");
-}
-
-static inline void
-tprint_sysret_pseudo_rval(void)
-{
-	STRACE_PRINTS("?");
-}
-
-static inline void
-tprint_sysret_interrupted(void)
-{
-	STRACE_PRINTS("?");
-}
+extern void tprint_io_dump_begin(void);
+/* The number of bytes of data in a line of a hex dump. */
+enum { IO_DUMP_LINE_BYTES = 16 };
+extern void tprint_io_dump_line(const unsigned char *data, unsigned int size,
+				unsigned long long offset,
+				unsigned long long total_size);
+extern void tprint_io_dump_fetch_failed(unsigned long long size,
+					unsigned long long fetch_size, int pid,
+					unsigned long long addr,
+					unsigned long long fetched);
+extern void tprint_io_dump_end(void);
+extern void tprint_io_dump_iov_begin(void);
+extern void tprint_io_dump_iov_buffer(unsigned long long size,
+				      unsigned int index);
+extern void tprint_io_dump_iov_end(void);
 
 # define PRINT_VAL_D(val_)						\
 	do {								\
@@ -222,12 +161,17 @@ tprint_sysret_interrupted(void)
 			zero_extend_signed_to_ull(val_));		\
 	} while (0)
 
+/* Width padding is for text display, not the structured hex value. */
 # define PRINT_VAL_0X(val_)						\
 	do {								\
 		tprints_object_type("hex");				\
-		tprintf_object_field_string("raw", "%#0*llx",		\
-			(int) sizeof(val_) * 2,				\
-			zero_extend_signed_to_ull(val_));		\
+		if (structured_output)					\
+			tprintf_object_field_string("raw", "%#llx",	\
+				zero_extend_signed_to_ull(val_));	\
+		else							\
+			tprintf_object_field_string("raw", "%#0*llx",	\
+				(int) sizeof(val_) * 2,			\
+				zero_extend_signed_to_ull(val_));	\
 	} while (0)
 
 # define PRINT_VAL_ADDR(val_)						\
@@ -316,7 +260,9 @@ tprint_sysret_interrupted(void)
 				tprint_array_next();			\
 			else						\
 				tprint_array_begin();			\
+			tprint_object_begin();				\
 			print_val_((where_).field_[i_]);		\
+			tprint_object_end();				\
 		}							\
 		tprint_array_end();					\
 	} while (0)
@@ -340,6 +286,7 @@ tprint_sysret_interrupted(void)
 				tprint_array_next();			\
 			else						\
 				tprint_array_begin();			\
+			tprint_object_begin();				\
 			for (size_t j_ = 0;				\
 			     j_ < ARRAY_SIZE((where_).field_[i_]);	\
 			     ++j_) {					\
@@ -347,9 +294,12 @@ tprint_sysret_interrupted(void)
 					tprint_array_next();		\
 				else					\
 					tprint_array_begin();		\
+				tprint_object_begin();			\
 				print_val_((where_).field_[i_][j_]);	\
+				tprint_object_end();			\
 			}						\
 			tprint_array_end();				\
+			tprint_object_end();				\
 		}							\
 		tprint_array_end();					\
 	} while (0)
@@ -501,6 +451,7 @@ tprint_sysret_interrupted(void)
 # define PRINT_FIELD_STRING(where_, field_, len_, style_)		\
 	do {								\
 		tprints_field_name(#field_);				\
+		tprints_object_type("string");				\
 		print_quoted_string((const char *)(where_).field_,	\
 				    (len_), (style_));			\
 	} while (0)
@@ -508,7 +459,8 @@ tprint_sysret_interrupted(void)
 # define PRINT_FIELD_CSTRING(where_, field_)				\
 	do {								\
 		tprints_field_name(#field_);				\
-		print_quoted_cstring((const char *) (where_).field_,	\
+		print_quoted_cstring("string",				\
+				     (const char *) (where_).field_,	\
 				     sizeof((where_).field_) +		\
 				     MUST_BE_ARRAY((where_).field_));	\
 	} while (0)
@@ -516,7 +468,8 @@ tprint_sysret_interrupted(void)
 # define PRINT_FIELD_CSTRING_SZ(where_, field_, size_)			\
 	do {								\
 		tprints_field_name(#field_);				\
-		print_quoted_cstring((const char *) (where_).field_,	\
+		print_quoted_cstring("string",				\
+				     (const char *) (where_).field_,	\
 				     (size_));				\
 	} while (0)
 
@@ -550,6 +503,7 @@ tprint_sysret_interrupted(void)
 # define PRINT_FIELD_HEX_ARRAY(where_, field_)				\
 	do {								\
 		tprints_field_name(#field_);				\
+		tprints_object_type("bytes");				\
 		print_quoted_string((const char *)(where_).field_,	\
 				    sizeof((where_).field_) +		\
 					    MUST_BE_ARRAY((where_).field_), \
@@ -559,6 +513,7 @@ tprint_sysret_interrupted(void)
 # define PRINT_FIELD_HEX_ARRAY_UPTO(where_, field_, upto_)		\
 	do {								\
 		tprints_field_name(#field_);				\
+		tprints_object_type("bytes");				\
 		print_quoted_string((const char *)(where_).field_,	\
 				    (upto_), QUOTE_FORCE_HEX);		\
 	} while (0)
@@ -631,10 +586,10 @@ tprint_sysret_interrupted(void)
 		print_dirfd((tcp_), (where_).field_);			\
 	} while (0)
 
-# define PRINT_FIELD_CHAR(where_, field_, flags_)		\
+# define PRINT_FIELD_CHAR(where_, field_)				\
 	do {								\
 		tprints_field_name(#field_);				\
-		print_char((where_).field_, (flags_));			\
+		tprint_char((where_).field_);				\
 	} while (0)
 
 # define PRINT_FIELD_TGID(where_, field_, tcp_)				\
@@ -743,6 +698,7 @@ tprint_sysret_interrupted(void)
 					    ##__VA_ARGS__);		\
 			} else {					\
 				tprints_field_name(#field_);		\
+				tprints_object_type("bytes");		\
 				print_quoted_string(			\
 					(void *)&(where_).field_,	\
 					len_ - start, QUOTE_FORCE_HEX);	\

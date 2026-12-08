@@ -58,28 +58,40 @@ find_arg_val_(const char *arg, const struct xlat_data *strs, size_t strs_size,
 	return  res ? res->val : not_found;
 }
 
-int
-str2timescale_ex(const char *arg, int empty_dflt, int null_dflt,
-		 int *width)
+static enum timescale
+parse_timescale_unit(const char *arg)
 {
-	static const struct xlat_data units[] = {
-		{ 1000000000U | (0ULL << 32), "s" },
-		{ 1000000U    | (3ULL << 32), "ms" },
-		{ 1000U       | (6ULL << 32), "us" },
-		{ 1U          | (9ULL << 32), "ns" },
+	static const struct {
+		const char *name;
+		enum timescale scale;
+	} units[] = {
+		{ .name = "s",  .scale = TIMESCALE_S },
+		{ .name = "ms", .scale = TIMESCALE_MS },
+		{ .name = "us", .scale = TIMESCALE_US },
+		{ .name = "ns", .scale = TIMESCALE_NS },
 	};
 
-	if (!arg)
-		return null_dflt;
-	if (!arg[0])
-		return empty_dflt;
+	if (!arg || !*arg)
+		return TIMESCALE_INVALID;
 
-	uint64_t res = find_arg_val(arg, units, null_dflt, -1ULL);
+	for (size_t i = 0; i < ARRAY_SIZE(units); ++i) {
+		if (!strcasecmp(arg, units[i].name))
+			return units[i].scale;
+	}
 
-	if (width && res != -1ULL)
-		*width = res >> 32;
+	return TIMESCALE_INVALID;
+}
 
-	return res & 0xffffffff;
+enum timescale
+str2timescale_optarg(const char *arg)
+{
+	return arg ? parse_timescale_unit(arg) : TIMESCALE_US;
+}
+
+enum timescale
+str2timescale_sfx(const char *arg)
+{
+	return arg && !*arg ? TIMESCALE_US : parse_timescale_unit(arg);
 }
 
 int
@@ -178,8 +190,8 @@ parse_ts(const char *s, struct timespec *t)
 			return -1;
 	}
 
-	int scale = str2timescale_sfx(endptr, NULL);
-	if (scale <= 0)
+	enum timescale scale = str2timescale_sfx(endptr);
+	if (scale == TIMESCALE_INVALID)
 		return -1;
 
 	if (float_len > int_len) {
@@ -428,10 +440,10 @@ printaddr64(const uint64_t addr)
 	if (!addr)
 		tprint_null();
 	else
-		PRINT_VAL_ADDR(addr);
+		tprint_addr(addr);
 }
 
-#define DEF_PRINTNUM(name, type, fmt) \
+#define DEF_PRINTNUM(name, type, fmt, vtype) \
 bool									\
 printnum_ ## name(struct tcb *const tcp, const kernel_ulong_t addr)	\
 {									\
@@ -439,7 +451,8 @@ printnum_ ## name(struct tcb *const tcp, const kernel_ulong_t addr)	\
 	if (umove_or_printaddr(tcp, addr, &num))			\
 		return false;						\
 	tprint_indirect_begin();					\
-	tprintf_string(fmt, num);					\
+	tprints_object_type(vtype);					\
+	tprintf_object_field_string("raw", fmt, num);			\
 	tprint_indirect_end();						\
 	return true;							\
 }
@@ -473,15 +486,15 @@ printpair_ ## name(struct tcb *const tcp, const kernel_ulong_t addr,	\
 	return true;							\
 }
 
-DEF_PRINTNUM(int_d, int, "%d")
-DEF_PRINTNUM(int_u, int, "%u")
-DEF_PRINTNUM(int_x, int, "%#x")
+DEF_PRINTNUM(int_d, int, "%d", "decimal")
+DEF_PRINTNUM(int_u, int, "%u", "unsigned")
+DEF_PRINTNUM(int_x, int, "%#x", "hex")
 DEF_PRINTNUM_ADDR(int, unsigned int)
 DEF_PRINTPAIR(int, int)
-DEF_PRINTNUM(short_u, short, "%hu")
-DEF_PRINTNUM(int64_d, uint64_t, "%" PRId64)
-DEF_PRINTNUM(int64_u, uint64_t, "%" PRIu64)
-DEF_PRINTNUM(int64_x, uint64_t, "%#" PRIx64)
+DEF_PRINTNUM(short_u, short, "%hu", "unsigned")
+DEF_PRINTNUM(int64_d, uint64_t, "%" PRId64, "decimal")
+DEF_PRINTNUM(int64_u, uint64_t, "%" PRIu64, "unsigned")
+DEF_PRINTNUM(int64_x, uint64_t, "%#" PRIx64, "hex")
 DEF_PRINTNUM_ADDR(int64, uint64_t)
 DEF_PRINTPAIR(int64, uint64_t)
 
@@ -1229,8 +1242,10 @@ proc_status_get_id_list(int proc_pid, int *id_buf, size_t id_buf_size,
  * If QUOTE_OMIT_LEADING_TRAILING_QUOTES `style' flag is set,
  * do not add leading and trailing quoting symbols.
  *
- * Returns 0 if QUOTE_0_TERMINATED is set and NUL was seen, 1 otherwise.
- * Note that if QUOTE_0_TERMINATED is not set, always returns 1.
+ * Returns 0 if a NUL was treated as a terminator by QUOTE_0_TERMINATED.
+ * With QUOTE_OMIT_TRAILING_0, it also returns 0 for a final NUL unless
+ * the entire string is hex-quoted.
+ * Otherwise, returns 1.
  */
 int
 string_quote(const char *instr, char *outstr, const unsigned int size,
@@ -1384,71 +1399,41 @@ string_quote(const char *instr, char *outstr, const unsigned int size,
 	return 0;
 }
 
-#ifndef ALLOCA_CUTOFF
-# define ALLOCA_CUTOFF	4032
-#endif
-#define use_alloca(n) ((n) <= ALLOCA_CUTOFF)
-
 /*
- * Quote string `str' of length `size' and print the result.
+ * Quote and print up to `size' bytes of `str' according to `style' and
+ * `escape_chars'.
  *
- * If QUOTE_0_TERMINATED `style' flag is set,
- * treat `str' as a NUL-terminated string and
- * quote at most (`size' - 1) bytes.
+ * With QUOTE_0_TERMINATED, a nonzero `size' includes space for the NUL,
+ * so at most (`size' - 1) bytes are quoted.  If QUOTE_EXPECT_TRAILING_0
+ * is also set and no NUL is found, append `...'.
  *
- * If QUOTE_OMIT_LEADING_TRAILING_QUOTES `style' flag is set,
- * do not add leading and trailing quoting symbols.
+ * QUOTE_OMIT_LEADING_TRAILING_QUOTES suppresses the surrounding quotes.
  *
- * Returns 0 if QUOTE_0_TERMINATED is set and NUL was seen, 1 otherwise.
- * Note that if QUOTE_0_TERMINATED is not set, always returns 1.
+ * Returns the result of string_quote, or -1 if quoting fails and `???'
+ * is printed instead.
  */
 int
 print_quoted_string_ex(const char *str, unsigned int size,
 		       const unsigned int style, const char *escape_chars)
 {
-	char *buf;
-	char *outstr;
-	unsigned int alloc_size;
 	int rc;
 
 	if (size && style & QUOTE_0_TERMINATED)
 		--size;
 
-	alloc_size = 4 * size;
-	if (alloc_size / 4 != size) {
-		error_func_msg("requested %u bytes exceeds %u bytes limit",
-			       size, -1U / 4);
-		tprint_unavailable();
-		return -1;
-	}
-	alloc_size += 1 + (style & QUOTE_OMIT_LEADING_TRAILING_QUOTES ? 0 : 2) +
-		(style & QUOTE_EMIT_COMMENT ? 7 : 0);
-
-	if (use_alloca(alloc_size)) {
-		outstr = alloca(alloc_size);
-		buf = NULL;
-	} else {
-		outstr = buf = malloc(alloc_size);
-		if (!buf) {
-			error_func_msg("memory exhausted when tried to allocate"
-				       " %u bytes", alloc_size);
-			tprint_unavailable();
-			return -1;
-		}
-	}
-
-	rc = string_quote(str, outstr, size, style, escape_chars);
-	tprints_string(outstr);
+	rc = tprints_quoted_string(str, size, style, escape_chars);
+	if (rc < 0)
+		return rc;
 
 	if (((style & (QUOTE_0_TERMINATED | QUOTE_EXPECT_TRAILING_0))
 	     == (QUOTE_0_TERMINATED | QUOTE_EXPECT_TRAILING_0)) && rc) {
 		tprint_more_data_follows();
 	}
 
-	free(buf);
 	return rc;
 }
 
+/* Like print_quoted_string_ex, with no additional characters to escape. */
 inline int
 print_quoted_string(const char *str, unsigned int size,
 		    const unsigned int style)
@@ -1457,29 +1442,34 @@ print_quoted_string(const char *str, unsigned int size,
 }
 
 /*
- * Quote a NUL-terminated string `str' of length up to `size' - 1
- * and print the result.
+ * Quote and print a NUL-terminated string within a buffer of `size' bytes
+ * as a value of type `type'.
  *
- * Returns 0 if NUL was seen, 1 otherwise.
+ * Returns 0 if NUL was seen, or 1 if it was not seen and `...' was appended.
+ * On quoting failure, prints `???' without `...' and returns -1.
  */
 int
-print_quoted_cstring(const char *str, unsigned int size)
+print_quoted_cstring(const char *type, const char *str, unsigned int size)
 {
+	tprints_object_type(type);
+
 	int unterminated =
 		print_quoted_string(str, size, QUOTE_0_TERMINATED);
 
-	if (unterminated)
+	if (unterminated > 0)
 		tprint_more_data_follows();
 
 	return unterminated;
 }
 
 /*
- * Print path string specified by address `addr' and length `n',
- * including the terminating NUL.
- * If path length exceeds `n - 1', append `...' to the output.
+ * Read and print a path from tracee address `addr', reading at most `n'
+ * bytes (capped at PATH_MAX), including the terminating NUL.  A successful
+ * read without a NUL is printed with `...' if quoting succeeds.
  *
- * Returns the result of umovestr.
+ * For a null address, print NULL and return -1.  Otherwise, return the
+ * result of umovestr: print the address on read failure, or `???' in place
+ * of the path if the read succeeds but quoting fails.
  */
 int
 printpathn(struct tcb *const tcp, const kernel_ulong_t addr, unsigned int n)
@@ -1504,7 +1494,8 @@ printpathn(struct tcb *const tcp, const kernel_ulong_t addr, unsigned int n)
 	if (nul_seen < 0)
 		printaddr(addr);
 	else {
-		print_quoted_cstring(path, (unsigned int) nul_seen ?: n);
+		print_quoted_cstring("path", path,
+				     (unsigned int) nul_seen ?: n);
 
 		if (nul_seen)
 			selinux_printfilecon(tcp, path);
@@ -1513,6 +1504,7 @@ printpathn(struct tcb *const tcp, const kernel_ulong_t addr, unsigned int n)
 	return nul_seen;
 }
 
+/* Like printpathn, with a read limit of PATH_MAX bytes. */
 int
 printpath(struct tcb *const tcp, const kernel_ulong_t addr)
 {
@@ -1521,22 +1513,24 @@ printpath(struct tcb *const tcp, const kernel_ulong_t addr)
 }
 
 /*
- * Print string specified by address `addr' and length `len'.
- * If `user_style' has QUOTE_0_TERMINATED bit set, treat the string
- * as a NUL-terminated string.
- * Pass `user_style' on to `string_quote'.
- * Append `...' to the output if either the string length exceeds `max_strlen',
- * or QUOTE_0_TERMINATED bit is set and the string length exceeds `len'.
+ * Print up to max_strlen bytes from tracee address `addr', with `len'
+ * as the read limit.  Read with umovestr if QUOTE_0_TERMINATED is set in
+ * `user_style', or umoven otherwise.
  *
- * Returns the result of umovestr if style has QUOTE_0_TERMINATED,
- * or the result of umoven otherwise.
+ * Append `...' if quoting succeeds without finding a terminator and `len'
+ * is nonzero, provided a terminator is expected (QUOTE_0_TERMINATED or
+ * QUOTE_EXPECT_TRAILING_0) or `len' exceeds max_strlen.
+ *
+ * For a null address, print NULL and return -1.  Otherwise, return the
+ * read result: print the address on read failure, or `???' without `...'
+ * if the read succeeds but quoting fails.  Failure to allocate the
+ * input buffer is still fatal.
  */
 int
 printstr_ex(struct tcb *const tcp, const kernel_ulong_t addr,
 	    const kernel_ulong_t len, const unsigned int user_style)
 {
 	static char *str;
-	static char *outstr;
 
 	unsigned int size;
 	unsigned int style = user_style;
@@ -1547,18 +1541,9 @@ printstr_ex(struct tcb *const tcp, const kernel_ulong_t addr,
 		tprint_null();
 		return -1;
 	}
-	/* Allocate static buffers if they are not allocated yet. */
-	if (!str) {
-		const unsigned int outstr_size =
-			4 * max_strlen + /* for quotes and NUL */ 3;
-		/*
-		 * We can assume that outstr_size / 4 == max_strlen
-		 * since we have a guarantee that max_strlen <= -1U / 4.
-		 */
-
+	/* Allocate the static buffer if it is not allocated yet. */
+	if (!str)
 		str = xmalloc(max_strlen + 1);
-		outstr = xmalloc(outstr_size);
-	}
 
 	/* Fetch one byte more because string_quote may look one byte ahead. */
 	size = max_strlen + 1;
@@ -1575,10 +1560,13 @@ printstr_ex(struct tcb *const tcp, const kernel_ulong_t addr,
 		return rc;
 	}
 
-	if (size > max_strlen)
+	if (size > max_strlen) {
 		size = max_strlen;
-	else
+		/* The last byte printed is not the last byte of the string. */
+		style &= ~QUOTE_OMIT_TRAILING_0;
+	} else {
 		str[size] = '\xff';
+	}
 
 	if ((style & (QUOTE_0_TERMINATED | QUOTE_EXPECT_TRAILING_0))
 	    == (QUOTE_0_TERMINATED | QUOTE_EXPECT_TRAILING_0)
@@ -1586,15 +1574,14 @@ printstr_ex(struct tcb *const tcp, const kernel_ulong_t addr,
 		--size;
 	}
 
-	/* If string_quote didn't see NUL and (it was supposed to be ASCIZ str
-	 * or we were requested to print more than -s NUM chars)...
-	 */
-	ellipsis = string_quote(str, outstr, size, style, NULL)
+	tprints_object_type(style & QUOTE_FORCE_HEX ? "bytes" : "string");
+
+	/* A quoting failure already printed `???' and needs no ellipsis. */
+	ellipsis = tprints_quoted_string(str, size, style, NULL) > 0
 		   && len
 		   && ((style & (QUOTE_0_TERMINATED | QUOTE_EXPECT_TRAILING_0))
 		       || len > max_strlen);
 
-	tprints_string(outstr);
 	if (ellipsis)
 		tprint_more_data_follows();
 
@@ -1684,19 +1671,22 @@ dumpiov_upto(struct tcb *const tcp, const int len, const kernel_ulong_t addr,
 		return;
 	}
 	if (umoven(tcp, addr, size, iov) >= 0) {
-		for (int i = 0; i < len; ++i) {
+		int i;
+
+		for (i = 0; i < len; ++i) {
 			kernel_ulong_t iov_len = iov_iov_len(i);
 			if (iov_len > data_size)
 				iov_len = data_size;
 			if (!iov_len)
 				break;
 			data_size -= iov_len;
-			/* include the buffer number to make it easy to
-			 * match up the trace with the source */
-			tprintf_string(" * %" PRI_klu " bytes in buffer %d\n",
-				       iov_len, i);
+			if (!i)
+				tprint_io_dump_iov_begin();
+			tprint_io_dump_iov_buffer(iov_len, i);
 			dumpstr(tcp, iov_iov_base(i), iov_len);
 		}
+		if (i)
+			tprint_io_dump_iov_end();
 	}
 	free(iov);
 #undef sizeof_iov
@@ -1705,27 +1695,12 @@ dumpiov_upto(struct tcb *const tcp, const int len, const kernel_ulong_t addr,
 #undef iov
 }
 
-void
-dumpstr(struct tcb *const tcp, const kernel_ulong_t addr,
-	const kernel_ulong_t len)
+static void
+dumpstr_data(struct tcb *const tcp, const kernel_ulong_t addr,
+	     const kernel_ulong_t len)
 {
-	/* xx xx xx xx xx xx xx xx  xx xx xx xx xx xx xx xx  1234567890123456 */
 	enum {
-		HEX_BIT = 4,
-
-		DUMPSTR_GROUP_BYTES = 8,
-		DUMPSTR_GROUPS = 2,
-		DUMPSTR_WIDTH_BYTES = DUMPSTR_GROUP_BYTES * DUMPSTR_GROUPS,
-
-		/** Width of formatted dump in characters.  */
-		DUMPSTR_WIDTH_CHARS = DUMPSTR_WIDTH_BYTES +
-			sizeof("xx") * DUMPSTR_WIDTH_BYTES + DUMPSTR_GROUPS,
-
-		DUMPSTR_GROUP_MASK = DUMPSTR_GROUP_BYTES - 1,
-		DUMPSTR_BYTES_MASK = DUMPSTR_WIDTH_BYTES - 1,
-
-		/** Minimal width of the offset field in the output.  */
-		DUMPSTR_OFFS_MIN_CHARS = 5,
+		DUMPSTR_WIDTH_BYTES = IO_DUMP_LINE_BYTES,
 
 		/** Arbitrarily chosen internal dumpstr buffer limit.  */
 		DUMPSTR_BUF_MAXSZ = 1 << 16,
@@ -1734,10 +1709,6 @@ dumpstr(struct tcb *const tcp, const kernel_ulong_t addr,
 	static_assert(!(DUMPSTR_BUF_MAXSZ % DUMPSTR_WIDTH_BYTES),
 		      "Maximum internal buffer size should be divisible "
 		      "by amount of bytes dumped per line");
-	static_assert(!(DUMPSTR_GROUP_BYTES & DUMPSTR_GROUP_MASK),
-		      "DUMPSTR_GROUP_BYTES is not power of 2");
-	static_assert(!(DUMPSTR_WIDTH_BYTES & DUMPSTR_BYTES_MASK),
-		      "DUMPSTR_WIDTH_BYTES is not power of 2");
 
 	if (len > len + DUMPSTR_WIDTH_BYTES || addr + len < addr) {
 		debug_func_msg("len %" PRI_klu " at addr %#" PRI_klx
@@ -1763,80 +1734,40 @@ dumpstr(struct tcb *const tcp, const kernel_ulong_t addr,
 		strsize = alloc_size;
 	}
 
-	/**
-	 * Characters needed in order to print the offset field. We calculate
-	 * it this way in order to avoid ilog2_64 call most of the time.
-	 */
-	const int offs_chars = len > (1 << (DUMPSTR_OFFS_MIN_CHARS * HEX_BIT))
-		? 1 + ilog2_klong(len - 1) / HEX_BIT : DUMPSTR_OFFS_MIN_CHARS;
 	kernel_ulong_t i = 0;
-	const unsigned char *src;
+	const unsigned char *src = str;
 
 	while (i < len) {
-		/*
-		 * It is important to overwrite all the byte values, as we
-		 * re-use the buffer in order to avoid its re-initialisation.
-		 */
-		static char outbuf[] = {
-			[0 ... DUMPSTR_WIDTH_CHARS - 1] = ' ',
-			'\0'
-		};
-		char *dst = outbuf;
-
 		/* Fetching data from tracee.  */
 		if (!i || (i % DUMPSTR_BUF_MAXSZ) == 0) {
 			kernel_ulong_t fetch_size = MIN(len - i, alloc_size);
 
 			if (umoven(tcp, addr + i, fetch_size, str) < 0) {
-				/*
-				 * Don't silently abort if we have printed
-				 * something already.
-				 */
-				if (i)
-					tprintf_string(" | <Cannot fetch %" PRI_klu
-						       " byte%s from pid %d"
-						       " @%#" PRI_klx ">\n",
-						       fetch_size,
-						       fetch_size == 1 ? "" : "s",
-						       tcp->pid, addr + i);
+				tprint_io_dump_fetch_failed(len, fetch_size,
+							    tcp->pid, addr + i,
+							    i);
 				return;
 			}
 			src = str;
 		}
 
-		/* hex dump */
-		do {
-			if (i < len) {
-				dst = sprint_byte_hex(dst, *src);
-			} else {
-				*dst++ = ' ';
-				*dst++ = ' ';
-			}
-			dst++; /* space is there */
-			i++;
-			if ((i & DUMPSTR_GROUP_MASK) == 0)
-				dst++; /* space is there */
-			src++;
-		} while (i & DUMPSTR_BYTES_MASK);
-
-		/* ASCII dump */
-		i -= DUMPSTR_WIDTH_BYTES;
-		src -= DUMPSTR_WIDTH_BYTES;
-		do {
-			if (i < len) {
-				if (is_print(*src))
-					*dst++ = *src;
-				else
-					*dst++ = '.';
-			} else {
-				*dst++ = ' ';
-			}
-			src++;
-		} while (++i & DUMPSTR_BYTES_MASK);
-
-		tprintf_string(" | %0*" PRI_klx "  %s |\n",
-			       offs_chars, i - DUMPSTR_WIDTH_BYTES, outbuf);
+		tprint_io_dump_line(src, MIN(len - i, DUMPSTR_WIDTH_BYTES),
+				    i, len);
+		src += DUMPSTR_WIDTH_BYTES;
+		i += DUMPSTR_WIDTH_BYTES;
 	}
+}
+
+void
+dumpstr(struct tcb *const tcp, const kernel_ulong_t addr,
+	const kernel_ulong_t len)
+{
+	if (!len)
+		return;
+
+	tprint_io_dump_begin();
+	dumpstr_data(tcp, addr, len);
+	tprint_io_dump_end();
 }
 
 bool
@@ -2047,11 +1978,10 @@ print_array_ex(struct tcb *const tcp,
 
 		if (tfetch_mem_func) {
 			if (!tfetch_mem_func(tcp, cur, elem_size, elem_buf)) {
-				if (cur == start_addr)
+				if (cur == start_addr) {
 					printaddr(cur);
-				else {
-					tprint_more_data_follows();
-					printaddr_comment(cur);
+				} else {
+					tprint_array_element_fetch_failed(cur);
 					truncated = true;
 				}
 				break;

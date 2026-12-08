@@ -24,7 +24,11 @@ fetch_nlattr(struct tcb *const tcp, struct nlattr *const nlattr,
 	     const bool in_array)
 {
 	if (len < sizeof(struct nlattr)) {
+		if (in_array)
+			tprint_object_begin();
 		printstr_ex(tcp, addr, len, QUOTE_FORCE_HEX);
+		if (in_array)
+			tprint_object_end();
 		return false;
 	}
 
@@ -32,8 +36,7 @@ fetch_nlattr(struct tcb *const tcp, struct nlattr *const nlattr,
 		return true;
 
 	if (in_array) {
-		tprint_more_data_follows();
-		printaddr_comment(addr);
+		tprint_array_element_fetch_failed(addr);
 	} else {
 		printaddr(addr);
 	}
@@ -81,8 +84,10 @@ decode_nlattr_with_data(struct tcb *const tcp,
 	const unsigned int nla_len = MIN(nla->nla_len, len);
 	const bool use_type = (size != -1U);
 
-	if (nla_len > NLA_HDRLEN)
+	if (nla_len > NLA_HDRLEN) {
 		tprint_array_begin();
+		tprint_object_begin();
+	}
 
 	print_nlattr(nla, table, dflt);
 
@@ -90,7 +95,7 @@ decode_nlattr_with_data(struct tcb *const tcp,
 		const unsigned int idx =
 			(use_type && size) ? nla->nla_type & NLA_TYPE_MASK : 0;
 
-		tprint_array_next();
+		tprint_array_element_next();
 		if (!decoders
 		    || (use_type && size && idx >= size)
 		    || !decoders[idx]
@@ -102,6 +107,7 @@ decode_nlattr_with_data(struct tcb *const tcp,
 		    )
 			printstr_ex(tcp, addr + NLA_HDRLEN,
 				    nla_len - NLA_HDRLEN, QUOTE_FORCE_HEX);
+		tprint_object_end();
 		tprint_array_end();
 	}
 }
@@ -151,8 +157,12 @@ decode_nlattr(struct tcb *const tcp,
 			is_array = true;
 		}
 
+		if (is_array)
+			tprint_object_begin();
 		decode_nlattr_with_data(tcp, &nla, addr, len, table, dflt,
 					decoders, size, opaque_data);
+		if (is_array)
+			tprint_object_end();
 
 		if (!next_addr)
 			break;
@@ -453,7 +463,7 @@ DECL_NLA(be64)
 #endif
 }
 
-#define DECODE_NLA_INTEGER(name, type, fmt)		\
+#define DECODE_NLA_INTEGER(name, type, print_val)	\
 DECL_NLA(name)						\
 {							\
 	type num;					\
@@ -461,22 +471,22 @@ DECL_NLA(name)						\
 	if (len < sizeof(num))				\
 		return false;				\
 	if (!umove_or_printaddr(tcp, addr, &num))	\
-		tprintf_string(fmt, num);		\
+		print_val(num);				\
 	return true;					\
 }
 
-DECODE_NLA_INTEGER(x8, uint8_t, "%#" PRIx8)
-DECODE_NLA_INTEGER(x16, uint16_t, "%#" PRIx16)
-DECODE_NLA_INTEGER(x32, uint32_t, "%#" PRIx32)
-DECODE_NLA_INTEGER(x64, uint64_t, "%#" PRIx64)
-DECODE_NLA_INTEGER(u8, uint8_t, "%" PRIu8)
-DECODE_NLA_INTEGER(u16, uint16_t, "%" PRIu16)
-DECODE_NLA_INTEGER(u32, uint32_t, "%" PRIu32)
-DECODE_NLA_INTEGER(u64, uint64_t, "%" PRIu64)
-DECODE_NLA_INTEGER(s8, int8_t, "%" PRId8)
-DECODE_NLA_INTEGER(s16, int16_t, "%" PRId16)
-DECODE_NLA_INTEGER(s32, int32_t, "%" PRId32)
-DECODE_NLA_INTEGER(s64, int64_t, "%" PRId64)
+DECODE_NLA_INTEGER(x8, uint8_t, PRINT_VAL_X)
+DECODE_NLA_INTEGER(x16, uint16_t, PRINT_VAL_X)
+DECODE_NLA_INTEGER(x32, uint32_t, PRINT_VAL_X)
+DECODE_NLA_INTEGER(x64, uint64_t, PRINT_VAL_X)
+DECODE_NLA_INTEGER(u8, uint8_t, PRINT_VAL_U)
+DECODE_NLA_INTEGER(u16, uint16_t, PRINT_VAL_U)
+DECODE_NLA_INTEGER(u32, uint32_t, PRINT_VAL_U)
+DECODE_NLA_INTEGER(u64, uint64_t, PRINT_VAL_U)
+DECODE_NLA_INTEGER(s8, int8_t, PRINT_VAL_D)
+DECODE_NLA_INTEGER(s16, int16_t, PRINT_VAL_D)
+DECODE_NLA_INTEGER(s32, int32_t, PRINT_VAL_D)
+DECODE_NLA_INTEGER(s64, int64_t, PRINT_VAL_D)
 
 DECL_NLA(xint)
 {

@@ -15,11 +15,13 @@
 #define PRINT_FIELD_CSTRING_OFFSET(where_, field_, str_buf_, str_size_)		\
 	do {									\
 		tprints_field_name(#field_);					\
-		if ((where_).field_ < (str_size_))				\
-			print_quoted_cstring((str_buf_) + (where_).field_,	\
+		if ((where_).field_ < (str_size_)) {				\
+			print_quoted_cstring("string",				\
+					     (str_buf_) + (where_).field_,	\
 					     (str_size_) - (where_).field_);	\
-		else								\
+		} else {							\
 			PRINT_VAL_X((where_).field_);				\
+		}								\
 	} while (0)
 
 #define PRINT_FIELD_CSTRING_SEQUENCE(tcp_, where_, field_, num_,		\
@@ -52,7 +54,7 @@ print_quoted_cstring_sequence(struct tcb *const tcp, const char *str,
 			return;
 		}
 
-		print_quoted_cstring(str, size);
+		print_quoted_cstring("string", str, size);
 
 		unsigned int len = strnlen(str, size);
 		if (len < size)
