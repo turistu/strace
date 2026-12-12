@@ -18,6 +18,11 @@ Noteworthy changes in release ?.? (????-??-??)
     and rules.
   * Implemented decoding of the NL_POLICY_TYPE_ATTR_BYTE_ORDER Netlink
     policy attribute.
+  * Implemented decoding of NLMSGERR_ATTR_POLICY in Netlink extended ACKs.
+  * Implemented decoding of missing-attribute diagnostics in Netlink
+    extended ACKs.
+  * Implemented symbolic status and extended ACK decoding in NLMSG_DONE
+    messages.
   * Implemented decoding of the IFLA_PACING_OFFLOAD Netlink attribute.
   * Implemented decoding of link-layer multicast addresses in AF_PACKET
     RTM_GETMULTICAST messages.
@@ -32,6 +37,7 @@ Noteworthy changes in release ?.? (????-??-??)
 
 * Bug fixes
   * Fixed decoding of Netlink messages split across multiple iovec buffers.
+  * Fixed decoding of Netlink extended ACK attributes after a padded request.
   * Fixed a tracing failure during process termination caused by mistaking
     an unavailable signal-delivery-stop for a group-stop.
   * Fixed -yy PTY endpoint annotations for file descriptors belonging to another

@@ -28,6 +28,7 @@
 #include <linux/netfilter/nfnetlink_osf.h>
 #include "xlat/netlink_ack_flags.h"
 #include "xlat/netlink_delete_flags.h"
+#include "xlat/netlink_done_flags.h"
 #include "xlat/netlink_flags.h"
 #include "xlat/netlink_get_flags.h"
 #include "xlat/netlink_new_flags.h"
@@ -475,6 +476,8 @@ decode_nlmsg_flags(const uint16_t flags, const uint16_t type,
 	if (type < NLMSG_MIN_TYPE) {
 		if (type == NLMSG_ERROR)
 			table = netlink_ack_flags;
+		else if (type == NLMSG_DONE)
+			table = netlink_done_flags;
 	} else if (family < ARRAY_SIZE(nlmsg_flags) && nlmsg_flags[family])
 		table = nlmsg_flags[family](type);
 
@@ -536,10 +539,21 @@ decode_nlmsgerr_attr_cookie(struct tcb *const tcp,
 }
 
 static const nla_decoder_t nlmsgerr_nla_decoders[] = {
-	[NLMSGERR_ATTR_MSG]	= decode_nla_str,
-	[NLMSGERR_ATTR_OFFS]	= decode_nla_u32,
-	[NLMSGERR_ATTR_COOKIE]	= decode_nlmsgerr_attr_cookie
+	[NLMSGERR_ATTR_MSG]		= decode_nla_str,
+	[NLMSGERR_ATTR_OFFS]		= decode_nla_u32,
+	[NLMSGERR_ATTR_COOKIE]		= decode_nlmsgerr_attr_cookie,
+	[NLMSGERR_ATTR_POLICY]		= decode_nla_policy,
+	[NLMSGERR_ATTR_MISS_TYPE]	= decode_nla_u32,
+	[NLMSGERR_ATTR_MISS_NEST]	= decode_nla_u32,
 };
+
+static void
+decode_extack_attrs(struct tcb *tcp, kernel_ulong_t addr, unsigned int len)
+{
+	decode_nlattr(tcp, addr, len, nlmsgerr_attrs, "NLMSGERR_ATTR_???",
+		      nlmsgerr_nla_decoders, ARRAY_SIZE(nlmsgerr_nla_decoders),
+		      NULL);
+}
 
 enum {
 	/* NLMSG_ERROR normally embeds a request, not another error. */
@@ -591,7 +605,11 @@ decode_nlmsgerr(struct tcb *const tcp,
 	const unsigned int payload =
 		MIN(len, capped ? sizeof(err.msg) : nlmsg_len);
 
-	if (len > payload) {
+	/* The echoed request is padded to alignment before the attributes. */
+	const unsigned int padding = -payload & (NLMSG_ALIGNTO - 1);
+	const unsigned int attrs_offset = payload + MIN(len - payload, padding);
+
+	if (len > attrs_offset) {
 		tprint_array_begin();
 		tprint_object_begin();
 	}
@@ -608,17 +626,47 @@ decode_nlmsgerr(struct tcb *const tcp,
 
 	tprint_struct_end();
 
-	if (len > payload) {
+	if (len > attrs_offset) {
 		tprint_array_element_next();
-		decode_nlattr(tcp, addr + payload,
-			      len - payload, nlmsgerr_attrs,
-			      "NLMSGERR_ATTR_???",
-			      nlmsgerr_nla_decoders,
-			      ARRAY_SIZE(nlmsgerr_nla_decoders),
-			      NULL);
+		decode_extack_attrs(tcp, addr + attrs_offset, len - attrs_offset);
 		tprint_object_end();
 		tprint_array_end();
 	}
+}
+
+static bool
+decode_nlmsg_done(struct tcb *tcp, uint16_t flags, kernel_ulong_t addr,
+		  unsigned int len)
+{
+	struct {
+		int32_t error;
+	} status;
+	const unsigned int status_len = sizeof(status.error);
+
+	if (len < status_len
+	    || (len > status_len && !(flags & NLM_F_ACK_TLVS)))
+		return false;
+
+	if (umove_or_printaddr(tcp, addr, &status.error))
+		return true;
+
+	const bool has_attrs = len > status_len;
+	if (has_attrs) {
+		tprint_array_begin();
+		tprint_object_begin();
+	}
+
+	tprint_struct_begin();
+	PRINT_FIELD_ERR_D(status, error);
+	tprint_struct_end();
+
+	if (has_attrs) {
+		tprint_array_element_next();
+		decode_extack_attrs(tcp, addr + status_len, len - status_len);
+		tprint_object_end();
+		tprint_array_end();
+	}
+	return true;
 }
 
 static const netlink_decoder_t netlink_decoders[] = {
@@ -663,13 +711,9 @@ decode_payload(struct tcb *const tcp,
 		return;
 	}
 
-	if (nlmsghdr->nlmsg_type == NLMSG_DONE && len == sizeof(int)) {
-		int num;
-
-		if (!umove_or_printaddr(tcp, addr, &num))
-			PRINT_VAL_D(num);
+	if (nlmsghdr->nlmsg_type == NLMSG_DONE
+	    && decode_nlmsg_done(tcp, nlmsghdr->nlmsg_flags, addr, len))
 		return;
-	}
 
 	printstr_ex(tcp, addr, len, QUOTE_FORCE_HEX);
 }
