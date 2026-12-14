@@ -3,24 +3,17 @@ Multi-Personality Support (MPERS)
 
 ## What Is MPERS
 
-MPERS (Multi-Personality Support) enables a single strace binary to correctly
-decode system calls from processes running different ABIs (Application Binary
-Interfaces) on the same kernel.
+MPERS (Multi-Personality Support) lets one strace binary decode several
+ABIs. Before adding a structure decoder, compare the field offsets and
+size it needs across personalities. A fixed layout does not need MPERS
+just because a compat process uses it. If only the size differs, see
+[the size-only pattern](#mpers-for-struct-size-only).
 
 For example, on x86_64:
 - 64-bit native processes (x86_64 ABI)
 - 32-bit processes (i386 ABI, via compat layer)
 - x32 processes (x32 ABI - 32-bit pointers with 64-bit syscalls)
 
-The challenge: structure layouts differ between these ABIs. A `struct stat`
-in i386 has different sizes and field offsets than in x86_64. To decode
-syscall arguments correctly, strace needs to know which personality the
-traced process is using and apply the corresponding structure definitions.
-
-MPERS solves this by compiling certain decoder files multiple times - once
-for each personality - with different compiler flags that produce different
-structure layouts. The resulting object files are linked into libmpers-m32.a
-(for 32-bit personality) and libmpers-mx32.a (for x32 personality) libraries.
 
 ## Which Architectures Use MPERS
 
@@ -50,18 +43,19 @@ grep SUPPORTED_PERSONALITIES src/linux/*/arch_defs_.h
 
 The MPERS build pipeline involves several stages:
 
-1. **Preprocessing** (mpers.sh): For each .c.mpers.i file, the source is
-   preprocessed with personality-specific compiler flags (-m32 or -mx32)
-   to extract type definitions.
+1. **Type discovery and compilation** (`mpers.sh`): Dependency
+   preprocessing identifies the types requested by each source file.
+   The script compiles a small object for each type with debug
+   information and the personality-specific compiler flags.
 
-2. **Parsing** (mpers.awk): The preprocessed output is parsed to extract
-   structure size and offset information, generating personality-specific
-   headers.
+2. **Layout extraction** (`readelf`, `mpers.awk`): `readelf` extracts
+   DWARF from each object. `mpers.awk` uses the size and offset information
+   to generate personality-specific type headers.
 
 3. **Compilation**: The source files are compiled multiple times:
    - Once for the native personality (linked directly into strace)
-   - Once for m32 personality (if SUPPORTED_PERSONALITIES > 1)
-   - Once for mx32 personality (if SUPPORTED_PERSONALITIES > 2)
+   - Once for each compat personality whose MPERS build is enabled and
+     supported by the configure checks
 
 4. **Library Creation**: The m32 and mx32 object files are collected into
    libmpers-m32.a and libmpers-mx32.a static libraries.
@@ -74,7 +68,8 @@ Build artifacts:
 - mpers-m32/ directory: Intermediate files for 32-bit personality
 - mpers-mx32/ directory: Intermediate files for x32 personality
 - m32_printer_decls.h, mx32_printer_decls.h: Function declarations
-- m32_printer_defs.h, mx32_printer_defs.h: Type definitions
+- m32_printer_defs.h, mx32_printer_defs.h: Printer dispatch definitions
+- m32_type_defs.h, mx32_type_defs.h: Type definitions
 - libmpers-m32.a, libmpers-mx32.a: Compiled libraries
 
 ## Which Files Need MPERS
@@ -210,9 +205,9 @@ example of this pattern.
 
 Marks a type for MPERS processing. Expands differently depending on build
 context:
-- During MPERS preprocessing: expands to a header file path that triggers
-  type extraction
-- In normal builds: expands to `"empty.h"` (no-op)
+- When `IN_MPERS` is defined: expands to the type-specific header path,
+  used for dependency discovery and compat compilation
+- Otherwise: expands to `"empty.h"` (no-op)
 
 The `type_name` must be a valid C identifier (underscores instead of spaces).
 

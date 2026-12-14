@@ -1,7 +1,15 @@
 # How to Add Netlink Decoders to strace
 
-This guide explains how to add support for decoding new netlink protocol
-families in strace.
+## Workflow
+
+1. Identify the protocol and dispatch point. For an existing protocol,
+   extend its message, family, or attribute decoder rather than adding
+   another top-level decoder.
+2. Add the UAPI names and decode the payload. Check lengths before
+   fetching headers or attributes.
+3. Register a new source file or dispatch entry as needed.
+4. [Test the decoder](#testing-netlink-decoders) and update `NEWS` for
+   user-visible decoding changes.
 
 ## Overview
 
@@ -13,9 +21,10 @@ of netlink messages for a specific protocol family. The decoder is
 - Handling `NLMSG_ERROR` messages
 - Handling standard `NLMSG_DONE` status and extended ACK payloads
 
-These are handled automatically by the netlink framework in
-`src/netlink.c` before your decoder is called. Your decoder's sole job
-is to decode and print the message payload based on the message type.
+The netlink framework in `src/netlink.c` handles the header, protocol
+family, and `NLMSG_ERROR`. It tries the family decoder first for
+`NLMSG_DONE`, then handles the standard status and extended ACK
+payload if the decoder declines it.
 
 ### Return Value
 
@@ -41,7 +50,9 @@ Netlink decoding is triggered from two call paths:
 **Path 2: sendmsg/recvmsg** (via `src/msghdr.c`):
 - `print_struct_msghdr()` checks if `family == AF_NETLINK`
 - If so, selects `iov_decode_netlink` as the iov decode function
-- `iov_decode_netlink()` calls `decode_netlink(tcp, fd, addr, len)`
+- `iov_decode_netlink()` calls `decode_netlink()` and carries the
+  remaining message length across iovec elements, so continuation bytes
+  are not mistaken for a new message header.
 
 ### Protocol Family Detection
 
@@ -214,7 +225,11 @@ static const netlink_decoder_t netlink_decoders[] = {
 **Add to `nlmsg_types[]` array** (for message type printing):
 
 ```c
-static const struct xlat_data nlmsg_types[] = {
+static const struct {
+	const nlmsg_types_decoder_t decoder;
+	const struct xlat *const xlat;
+	const char *const dflt;
+} nlmsg_types[] = {
 	/* ... existing entries ... */
 	[NETLINK_YOUR_SUBSYS] = { NULL, nl_your_subsys_types, "YOUR_SUBSYS_MSG_???" },
 };
@@ -240,7 +255,7 @@ Create xlat files for message types and attributes:
 **`src/xlat/nl_your_subsys_types.in`** (message types):
 
 ```
-#From linux/your_subsys.h
+#From include/uapi/linux/your_subsys.h
 YOUR_SUBSYS_MSG_GET
 YOUR_SUBSYS_MSG_SET
 YOUR_SUBSYS_MSG_NEW
@@ -250,7 +265,7 @@ YOUR_SUBSYS_MSG_DEL
 **`src/xlat/nl_your_subsys_attrs.in`** (if using netlink attributes):
 
 ```
-#From linux/your_subsys.h
+#From include/uapi/linux/your_subsys.h
 YOUR_SUBSYS_ATTR_NAME
 YOUR_SUBSYS_ATTR_VALUE
 YOUR_SUBSYS_ATTR_FLAGS
@@ -271,63 +286,14 @@ libstrace_a_SOURCES = \
 	...
 ```
 
-Xlat files (`src/xlat/*.in`) are automatically processed by the build
-system.
+Follow the [build and regeneration steps](HOWTO_TEST.md#running-tests)
+after registering a new xlat table or test.
 
 ### Step 7: Write Tests
 
-Create `tests/netlink_your_subsys.c`:
-
-```c
-#include "tests.h"
-#include "test_netlink.h"
-#include <linux/netlink.h>
-#include <linux/your_subsys.h>
-
-int
-main(void)
-{
-	skip_if_unavailable("/proc/self/fd/");
-
-	int fd = create_nl_socket(NETLINK_YOUR_SUBSYS);
-
-	/* Construct and send netlink message */
-	struct {
-		struct nlmsghdr nlh;
-		struct your_subsys_msg msg;
-	} req = {
-		.nlh = {
-			.nlmsg_len = sizeof(req),
-			.nlmsg_type = YOUR_SUBSYS_MSG_GET,
-			.nlmsg_flags = NLM_F_REQUEST,
-		},
-		.msg = { /* ... */ },
-	};
-
-	/* Send message */
-	sendto(fd, &req, sizeof(req), MSG_DONTWAIT, NULL, 0);
-
-	/* Print expected strace output */
-	printf("sendto(%d, [{nlmsg_len=%u, nlmsg_type=YOUR_SUBSYS_MSG_GET, "
-	       "nlmsg_flags=NLM_F_REQUEST, nlmsg_seq=0, nlmsg_pid=0}, ...], "
-	       "%u, MSG_DONTWAIT, NULL, 0) = %s\n",
-	       fd, (unsigned)sizeof(req), (unsigned)sizeof(req),
-	       sprintrc(-1));
-
-	puts("+++ exited with 0 +++");
-	return 0;
-}
-```
-
-Register the test in `tests/gen_tests.in`:
-
-```
-netlink_your_subsys +netlink_sock_diag.test
-```
-
-The `+netlink_sock_diag.test` pattern uses the shared netlink test
-script. See [HOWTO_TEST.md](HOWTO_TEST.md) for comprehensive testing
-guidance.
+Use the [Netlink fixture and runner](#testing-netlink-decoders) below.
+Register the fixture separately from its runner using the
+[test registration table](HOWTO_TEST.md#test-registration).
 
 ### Step 8: Update NEWS
 
@@ -356,6 +322,7 @@ decode_netlink_your_subsys(struct tcb *const tcp,
 		else if (!umove_or_printaddr(tcp, addr, &cfg)) {
 			tprint_struct_begin();
 			PRINT_FIELD_U(cfg, version);
+			tprint_struct_next();
 			PRINT_FIELD_X(cfg, flags);
 			tprint_struct_end();
 		}
@@ -389,6 +356,7 @@ decode_netlink_your_subsys(struct tcb *const tcp,
 	else if (!umove_or_printaddr(tcp, addr, &msg)) {
 		tprint_struct_begin();
 		PRINT_FIELD_XVAL(msg, family, addrfams, "AF_???");
+		tprint_struct_next();
 		PRINT_FIELD_U(msg, version);
 		tprint_struct_end();
 
@@ -440,7 +408,7 @@ decode_netlink_your_subsys(struct tcb *const tcp,
 	if (len < sizeof(family))
 		return false;
 
-	if (umove(tcp, addr, &family))
+	if (umove_or_printaddr(tcp, addr, &family))
 		return true;
 
 	const unsigned int index = nlmsghdr->nlmsg_type - YOUR_SUBSYS_BASE;
@@ -490,7 +458,7 @@ decode_netlink_your_subsys(struct tcb *const tcp,
 	if (len < sizeof(family))
 		return false;
 
-	if (umove(tcp, addr, &family))
+	if (umove_or_printaddr(tcp, addr, &family))
 		return true;
 
 	if (family >= ARRAY_SIZE(diag_decoders))
@@ -519,21 +487,25 @@ For NETLINK_GENERIC, dispatch is based on dynamically-assigned generic
 netlink family IDs:
 
 ```c
-#define DECL_GENL_DECODER(name) \
-void name(struct tcb *tcp, const struct genlmsghdr *hdr, \
-          kernel_ulong_t addr, unsigned int len)
+#include "netlink_generic.h"
 
-DECL_GENL_DECODER(decode_your_genl_family);
+DECL_NETLINK_GENERIC_DECODER(decode_your_genl_family);
 
-static const struct genl_family genl_families[] = {
+/* Entry in genl_decoders[]: */
 	{ "your_family_name", decode_your_genl_family, 0 },
-};
-
-/* In decode_netlink_generic: */
-const struct genl_decoder *decoder = lookup_genl_decoder(nlmsghdr->nlmsg_type);
-if (decoder)
-	decoder->decoder(tcp, &ghdr, addr + offset, len - offset);
 ```
+
+A Generic Netlink family callback returns `false` without printing anything
+for commands it does not handle. The framework then prints the numeric
+command and raw attributes. On a handled command, the callback calls
+`print_genl_header()` with the appropriate command table before printing
+attributes. Use the current message's `flags`, not syscall
+direction, to distinguish requests from replies when the command spaces
+differ.
+
+Strace takes a snapshot of the Generic Netlink family registry on first
+use. A family registered later may not get its decoder, and reusing a
+family ID can leave the old name and decoder associated with that ID.
 
 See `src/netlink_generic.c`, `src/netlink_nlctrl.c`, and
 `src/netlink_generic.h` for real examples with
@@ -649,6 +621,7 @@ decode_your_custom_attr(struct tcb *const tcp,
 
 	tprint_struct_begin();
 	PRINT_FIELD_U(data, field1);
+	tprint_struct_next();
 	PRINT_FIELD_X(data, field2);
 	tprint_struct_end();
 
@@ -658,7 +631,7 @@ decode_your_custom_attr(struct tcb *const tcp,
 
 For the full list of built-in attribute decoders (`decode_nla_str`,
 `decode_nla_u32`, `decode_nla_in_addr`, etc.), see
-[DECODER_API.md](DECODER_API.md).
+`src/nlattr.h`.
 
 ## Testing Netlink Decoders
 
@@ -667,13 +640,32 @@ For the full list of built-in attribute decoders (`decode_nla_str`,
 Most netlink tests use this pattern:
 1. Create a real netlink socket via `create_nl_socket()`
 2. Construct netlink messages in userspace
-3. Send messages via `sendto()` with `MSG_DONTWAIT`
+3. Send messages via `sendto()` with `MSG_OOB | MSG_DONTWAIT`
 4. Print expected strace output to stdout
 5. Test framework compares strace's actual output with expected output
 
-Tests do **not** use injection. They send real messages to real sockets.
-The messages typically return errors (since they're nonsensical), but
-the test only verifies strace's decoding of the message content.
+**Netlink decoder tests do not use syscall injection.**
+
+Strace decodes the buffer on `sendto()` entry, so a test can send a
+reply-shaped message without depending on the kernel to generate it.
+To keep fixture messages away from kernel command handlers, add `MSG_OOB`:
+Linux rejects it on netlink sockets before dispatching the message. Use
+`sprintrc()` to print the actual syscall result.
+
+For Generic Netlink tests covering several families or xlat modes, build
+separate fixture executables with the family and expected output mode
+selected at compile time. Keep each family's fixtures in its own source
+file and share the probing and sending code. Run the same cases for
+that family in all xlat modes. See
+[Xlat Output Format Tests](HOWTO_TEST.md#xlat-output-format-tests--xabbrev--xraw--xverbose).
+
+Discover the family ID at runtime. A `CTRL_CMD_GETFAMILY` request can load
+the requested family, so complete discovery before strace first looks up
+a Generic Netlink family ID and snapshots the registry. In a test that
+traces only `sendto()`, use `sendmsg()` for discovery in the same process.
+Strace then first consults the registry when decoding a fixture. Skip
+when the family is unavailable or a known environment restriction blocks
+the probe; fail on malformed replies or unexpected errors.
 
 **Example:**
 
@@ -702,12 +694,13 @@ main(void)
 		.msg = { .field = 42 },
 	};
 
-	sendto(fd, &req, sizeof(req), MSG_DONTWAIT, NULL, 0);
+	long rc = sendto(fd, &req, sizeof(req), MSG_OOB | MSG_DONTWAIT,
+			 NULL, 0);
 	printf("sendto(%d, [{nlmsg_len=%u, nlmsg_type=YOUR_SUBSYS_MSG_GET, "
 	       "nlmsg_flags=NLM_F_REQUEST, nlmsg_seq=0, nlmsg_pid=0}, "
-	       "{field=42}], %u, MSG_DONTWAIT, NULL, 0) = %s\n",
+	       "{field=42}], %u, MSG_OOB|MSG_DONTWAIT, NULL, 0) = %s\n",
 	       fd, (unsigned)sizeof(req), (unsigned)sizeof(req),
-	       sprintrc(-1));
+	       sprintrc(rc));
 
 	puts("+++ exited with 0 +++");
 	return 0;
@@ -716,19 +709,19 @@ main(void)
 
 ### Shared Test Script: netlink_sock_diag.test
 
-Almost all netlink tests use `+netlink_sock_diag.test` as their test
-runner in `tests/gen_tests.in`:
+For a `sendto()` fixture, use the shared runner in `tests/gen_tests.in`.
+Pass additional trace options on the same line when needed:
 
 ```
-netlink_your_subsys +netlink_sock_diag.test
+netlink_your_subsys +netlink_sock_diag.test -a22
 ```
 
 This shared script:
 1. Runs `../netlink_netlink_diag` to verify netlink socket availability
 2. Calls `run_strace_match_diff -e trace=sendto "$@"`
 
-The `run_strace_match_diff` function runs the test program, captures its
-stdout as expected output, runs strace, and compares the outputs.
+See [test registration](HOWTO_TEST.md#test-registration) for the
+fixture executable and ignore entry.
 
 ### Test Helpers
 
@@ -755,35 +748,6 @@ stdout as expected output, runs strace, and compares the outputs.
 - Many pre-defined integer checkers
 
 See [HOWTO_TEST.md](HOWTO_TEST.md) for comprehensive testing guidance.
-
-### gen_tests.in Registration
-
-Register your test in `tests/gen_tests.in`:
-
-```
-netlink_your_subsys +netlink_sock_diag.test
-```
-
-For tests with special options:
-
-```
-netlink_your_subsys +netlink_sock_diag.test -a22
-```
-
-### Common Test Guards
-
-**Skip if /proc unavailable:**
-
-```c
-skip_if_unavailable("/proc/self/fd/");
-```
-
-**Skip if socket creation fails:**
-
-```c
-int fd = create_nl_socket(NETLINK_YOUR_SUBSYS);
-/* create_nl_socket() calls perror_msg_and_skip() on failure */
-```
 
 ## Real-World Examples
 

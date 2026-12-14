@@ -1,23 +1,16 @@
 # Bundled Linux UAPI Headers
 
-The `bundled/` directory contains Linux kernel User-space API (UAPI) headers
-bundled with strace for build portability and forward compatibility.
+To import headers, use
+[`maint/update-bundled-headers.sh`](../maint/update-bundled-headers.sh)
+with a checked-out Linux tree. For a header not yet bundled, add it to
+[`bundled/Makefile.am`](../bundled/Makefile.am) first. Import the output
+of `make headers_install`, not raw kernel headers.
 
 ## Purpose
 
-strace bundles a subset of Linux kernel UAPI headers to ensure:
-
-1. **Build portability** — strace can be built on systems with older kernel
-   headers that lack definitions for newer syscalls, ioctls, or constants
-2. **Consistency** — builds produce consistent results across different
-   distributions and kernel header versions
-3. **Forward compatibility** — strace can decode newer kernel features even
-   when built on older systems
-
-The build selects either the bundled or the system kernel headers at
-configure time. When bundled headers are selected, their `-isystem` paths
-precede the compiler's default system include paths; they are not a
-per-header fallback for missing definitions.
+Bundled UAPI headers let builds on older systems decode newer features.
+Configure selects whether to put the bundled include paths ahead of the
+system paths; they are not a per-header fallback for missing definitions.
 
 ## Directory Structure
 
@@ -26,7 +19,6 @@ bundled/linux/
 ├── COPYING                 GPL-2.0 with Linux syscall exception
 ├── GPL-2.0                 Full GPL-2.0 license text
 ├── Linux-syscall-note      Syscall exception text
-├── Makefile.am             Build system integration
 ├── include/uapi/
 │   ├── asm-generic/        Generic architecture headers
 │   ├── linux/              Main Linux UAPI headers
@@ -39,7 +31,8 @@ bundled/linux/
 └── arch/                   Architecture-specific headers
 ```
 
-At distribution time, `bundled/Makefile.am` creates a symlink:
+Build rules are in `bundled/Makefile.am`. At distribution time it creates
+a symlink:
 `include/uapi/asm → asm-generic` so that architectures using generic
 definitions can find them.
 
@@ -92,9 +85,9 @@ The file `bundled/linux/include/uapi/linux/version.h` tracks the bundled
 kernel version. Example:
 
 ```c
-#define LINUX_VERSION_CODE 459520
+#define LINUX_VERSION_CODE 459776
 #define LINUX_VERSION_MAJOR 7
-#define LINUX_VERSION_PATCHLEVEL 3
+#define LINUX_VERSION_PATCHLEVEL 4
 #define LINUX_VERSION_SUBLEVEL 0
 ```
 
@@ -103,7 +96,9 @@ version during auto-detection.
 
 ## What Is Bundled
 
-The bundled headers currently track Linux kernel v7.3 (see `version.h`):
+The current baseline is Linux v7.4-rc1, with selected headers updated
+separately. `version.h` records the numeric release version, not the
+release-candidate suffix. The bundle includes:
 
 - **Main Linux UAPI headers**: syscall structures, ioctl definitions,
   constants and enums for BPF, io_uring, perf_event, prctl, seccomp,
@@ -111,7 +106,7 @@ The bundled headers currently track Linux kernel v7.3 (see `version.h`):
 - **Subdirectory headers**: io_uring/, netfilter/, netfilter/ipset/, sched/,
   mtd/, rdma/
 - **Generic architecture headers**: `asm-generic/fcntl.h`,
-  `asm-generic/hugetlb_encode.h`
+  `asm-generic/hugetlb_encode.h`, `asm-generic/posix_types.h`
 - **Architecture-specific headers**: `asm/fcntl.h` for alpha, arm, arm64,
   ia64, m68k, mips, parisc, powerpc, sparc
 
@@ -203,43 +198,9 @@ tarballs.
 
 ## Commit Message Format
 
-Follow strace's ChangeLog-style commit messages (see
-[COMMIT-MESSAGES.md](COMMIT-MESSAGES.md)).
-
-### Updating existing headers
-
-```
-bundled: update linux UAPI headers to vX.Y
-
-* bundled/linux/include/uapi/linux/io_uring.h: Update to
-headers_install'ed Linux kernel vX.Y.
-* bundled/linux/include/uapi/linux/prctl.h: Likewise.
-* bundled/linux/include/uapi/linux/version.h: Likewise.
-```
-
-For kernel RC versions, reference the specific RC (e.g., `v7.1-rc7`).
-
-When updating for a specific feature or kernel commit:
-
-```
-bundled: update linux/io_uring.h from linux vX.Y
-
-Pulls in IORING_OP_WAITID from kernel commit 1234abcd
-(io_uring: add IORING_OP_WAITID support).
-
-* bundled/linux/include/uapi/linux/io_uring.h: Update to
-headers_install'ed Linux kernel vX.Y.
-```
-
-### Adding a new header
-
-```
-bundled: add uapi/linux/pidfd.h
-
-* bundled/linux/include/uapi/linux/pidfd.h: New file, imported from
-headers_install'ed Linux kernel vX.Y.
-* bundled/Makefile.am (EXTRA_DIST): Add linux/include/uapi/linux/pidfd.h.
-```
+Follow [COMMIT-MESSAGES.md](COMMIT-MESSAGES.md). Name the exact Linux
+release or release candidate, say the files came from `headers_install`,
+and cite the motivating kernel change if selecting a header for one feature.
 
 ## Relationship to Xlat Files
 

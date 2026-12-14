@@ -57,8 +57,8 @@ and initialization:
 - Sets up signal handlers
 - Configures ptrace options (PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEEXEC |
   PTRACE_O_TRACEEXIT by default)
-- Either calls `startup_child()` if a command is given, or
-  `startup_attach()` if attaching to existing PIDs
+- Calls `startup_child()` if a command is given and `startup_attach()`
+  if attaching to existing PIDs; a single invocation can do both
 
 ### Process Attachment (PTRACE_SEIZE vs PTRACE_ATTACH)
 
@@ -293,8 +293,10 @@ via the `qualify()` function, which dispatches to specific handlers:
 - `-e signal=` -- signal filtering
 - `-e status=` -- status-based output filtering
 - `-e read=` / `-e write=` -- data dumping
-- `-e decode-fd=` -- fd path/socket decoding
-- `-e decode-pid=` -- pid comm name decoding
+- `-e trace-fds=` -- filters syscalls by file descriptor
+- `-e decode-fds=` -- fd path, socket, and other descriptor annotations
+- `-e decode-pids=` -- PID namespace and command-name annotations
+- `-e namespace=new` -- new namespace identifiers
 
 Each qualifier uses `number_set` arrays (per-personality bitsets). The
 `qual_flags()` function converts set membership into QUAL_* bitmask
@@ -325,12 +327,17 @@ children).
 
 ### Output Formatting
 
-The output system (`src/strace.c`) handles formatting and printing:
+`src/strace.c` manages trace output streams and line prefixes.
+`src/print_fields.c` provides the formatting helpers used by decoders
+and the syscall output path:
 
 - `printleader(tcp)` -- Prints PID prefix (if multi-process), timestamp
   (if `-t`/`-tt`/`-ttt`), handles line resumption
 - `tprintf_string()` / `tprints_string()` -- Output to `tcp->outf`
 - `line_ended()` -- Resets column counter, clears `printing_tcp`
+- `tprint_syscall_exit_line_end()` -- Ends the syscall result line
+- `tprint_syscall_exit_event_end()` -- Ends the event after associated
+  output such as data dumps
 
 With `-o <file>`, all output goes to the specified file. With `-ff`,
 each process gets its own file named `<outfname>.<pid>`.
@@ -360,7 +367,7 @@ matches the status filter) or discarded.
 The `--inject` option (`src/inject.c`) allows tampering with syscalls.
 Injection types:
 
-- **INJECT_F_SIGNAL** -- Inject signal instead of syscall
+- **INJECT_F_SIGNAL** -- Deliver a signal at syscall entry
 - **INJECT_F_ERROR** -- Inject error return code
 - **INJECT_F_RETVAL** -- Inject specific return value
 - **INJECT_F_DELAY_ENTER** -- Delay before syscall
@@ -370,41 +377,25 @@ Injection types:
 - **INJECT_F_POKE_EXIT** -- Modify memory after syscall
 
 Implementation: When a syscall matches injection rules, strace modifies
-registers before/after the syscall or uses PTRACE_SETREGS to skip
-execution entirely and inject a fake return value.
+arguments, syscall number, or return value as needed. It uses
+`PTRACE_SET_SYSCALL_INFO` when supported and architecture-specific
+mechanisms otherwise. Return-value or error injection can prevent
+the original syscall from executing.
 
 ## Subsystems
 
 ### Xlat Translation System
 
-The xlat system converts numeric constants to symbolic names. Input
-files (`src/xlat/*.in`) are processed by `gen.sh` to generate C headers
-with lookup tables.
-
-Printing functions like `printxval()` (exclusive values) and
-`printflags()` (OR-able flags) perform table lookups with support for
-multiple output styles (`-Xabbrev`, `-Xverbose`, `-Xraw`).
-
-For comprehensive xlat documentation, see
-[README-xlat.md](README-xlat.md). For xlat printing API, see
-[DECODER_API.md](DECODER_API.md).
+Decoders pass generated xlat tables to printers in `src/xlat.c`, which
+apply lookup and output style. See [the xlat format](README-xlat.md)
+and [the printer API](DECODER_API.md#xlat-translation-printing).
 
 ### Multi-Personality (MPERS)
 
-On architectures like x86_64, a single kernel can run binaries of
-different ABIs (64-bit, 32-bit i386, 32-bit x32). Struct layouts differ
-between these ABIs.
-
-**The Problem:** When decoding a `stat()` syscall from a 32-bit tracee
-on 64-bit strace, we must use the 32-bit struct layout, not the native
-64-bit layout.
-
-**The Solution:** MPERS compiles certain files multiple times with
-different `-m32`/`-mx32` flags. The objects are linked into
-`libmpers-m32.a` and `libmpers-mx32.a`. At runtime, strace selects the
-correct decoder based on the tracee's personality.
-
-For implementation details, see [README-mpers.md](README-mpers.md).
+The syscall path selects the tracee personality before decoding.
+Personality-specific dispatch then selects the printer or fetcher for
+that ABI. See [README-mpers.md](README-mpers.md) for layout extraction,
+build rules, and decoder changes.
 
 ### Netlink Decoding
 
@@ -412,13 +403,17 @@ Netlink is a Linux IPC mechanism using special sockets. The main
 dispatch (`src/netlink.c`) uses a `netlink_decoders[]` array indexed by
 netlink family (NETLINK_ROUTE, NETLINK_CRYPTO, NETLINK_GENERIC, etc.).
 
-When strace intercepts sendto() or recvfrom() on a netlink socket:
+When strace decodes a netlink buffer from a call such as `sendto()`,
+`recvfrom()`, `sendmsg()`, or `recvmsg()`:
 
 1. Determines netlink family from the socket
 2. Fetches the `struct nlmsghdr` message header
 3. Dispatches to family-specific decoder
 4. Decodes nested netlink attributes (TLV structures) using helpers
    from `src/nlattr.h`
+
+The message/iovec path tracks the remaining message length across
+buffers so continuation bytes are not mistaken for a new header.
 
 For adding netlink decoders, see
 [HOWTO_ADD_NETLINK.md](HOWTO_ADD_NETLINK.md).
@@ -430,7 +425,7 @@ The `-y` flag enables file descriptor path decoding. The
 reading `/proc/<pid>/fd/<fd>` symlinks via `getfdpath_pid()`
 (`src/pathtrace.c`).
 
-With `--decode-fd=` options, strace can additionally decode socket
+With `--decode-fds=` options, strace can additionally decode socket
 details (local/remote addresses), device information, eventfd/pidfd/
 signalfd details.
 
@@ -465,7 +460,8 @@ For details, see [maint/gen/README.md](../maint/gen/README.md).
 Major decoder files include:
 
 - **src/io.c** -- read, write, pread, pwrite, readv, writev
-- **src/desc.c** -- dup, fcntl, ioctl dispatching
+- **src/desc.c** -- dup, fcntl, and related descriptor syscalls
+- **src/ioctl.c** -- ioctl command lookup and decoder dispatch
 - **src/net.c** -- socket, bind, connect, sendto, recvfrom
 - **src/signal.c** -- sigaction, sigprocmask, kill, rt_sigqueueinfo
 - **src/mem.c** -- mmap, mprotect, brk, munmap

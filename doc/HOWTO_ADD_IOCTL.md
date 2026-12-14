@@ -1,7 +1,14 @@
 # How to Add Ioctl Decoders to strace
 
-This guide explains how to add support for decoding new ioctl commands
-in strace.
+## Workflow
+
+1. Find the ioctl type and its existing dispatch case. Add a subsystem
+   decoder only if the command does not fit an existing one.
+2. Decode `argp` and choose the [return flags](#decoder-return-values).
+   Check compat layouts and ioctl numbers before matching the command.
+3. Register the decoder and any decoder-specific xlat tables.
+4. [Test the decoder](#testing-ioctl-decoders), including the exit phase
+   when needed, and update `NEWS` for the new decoding.
 
 ## Overview
 
@@ -66,9 +73,10 @@ When strace intercepts an `ioctl()` call, `SYS_FUNC(ioctl)` in
 **Table-based lookup** (most commands):
 - `ioctl_lookup()` performs binary search in `ioctlent0.h` (or
   `ioctlent1.h`, `ioctlent2.h` for multi-personality builds)
-- These tables are generated from kernel headers via `maint/` scripts
-- New ioctl commands become available for name lookup when `ioctls_*.h`
-  files are updated (see `HACKING-scripts`)
+- The `maint/` scripts update the checked-in `ioctls_*.h` input tables
+  from kernel headers (see `HACKING-scripts`)
+- At build time `ioctlsort` turns the inputs for each personality into
+  the corresponding `ioctlent*.h` lookup table
 - Your decoder does not need to handle name lookup
 
 ### Arg Decoding Dispatch
@@ -226,23 +234,11 @@ switch (_IOC_TYPE(code)) {
 
 ### Step 5: Create Xlat Files
 
-Create `src/xlat/subsystem_ioctl_cmds.in` for ioctl command names:
-
-```
-#From linux/subsystem.h
-SUBSYS_CMD_1
-SUBSYS_CMD_2
-SUBSYS_CMD_3
-```
-
-If the ioctl uses flags or enums, create additional xlat files:
-
-```
-src/xlat/subsystem_flags.in
-src/xlat/subsystem_modes.in
-```
-
-See [README-xlat.md](README-xlat.md) for xlat file format details.
+The generic ioctl lookup tables supply command names; do not add a
+separate command-name xlat just to name a decoded command. Use the
+[command lookup process](#command-name-resolution) for missing ioctl
+names. For flags or enum values printed by the decoder, reuse a
+matching table or add one using [README-xlat.md](README-xlat.md).
 
 ### Step 6: Update Build System
 
@@ -257,47 +253,13 @@ libstrace_a_SOURCES = \
 	...
 ```
 
-Xlat files (`src/xlat/*.in`) are automatically processed by the build
-system.
+Follow the [build and regeneration steps](HOWTO_TEST.md#running-tests)
+after registering a new xlat table or test.
 
 ### Step 7: Write Tests
 
-Create `tests/ioctl_subsystem.c`:
-
-```c
-#include "tests.h"
-#include "scno.h"
-#include <linux/ioctl.h>
-#include <linux/subsystem.h>
-
-int
-main(void)
-{
-	/* Use invalid fd to test decoding without hardware */
-	struct subsys_struct arg = { .field = 42 };
-	long rc = ioctl(-1, SUBSYS_CMD_1, &arg);
-	printf("ioctl(-1, SUBSYS_CMD_1, {field=42}) = %s\n",
-	       sprintrc(rc));
-
-	/* Test error cases */
-	ioctl(-1, SUBSYS_INVALID_CMD, NULL);
-	printf("ioctl(-1, SUBSYS_INVALID_CMD, NULL) = %s\n",
-	       sprintrc(rc));
-
-	puts("+++ exited with 0 +++");
-	return 0;
-}
-```
-
-Register the test in `tests/gen_tests.in`:
-
-```
-ioctl_subsystem +ioctl.test
-```
-
-The `+ioctl.test` pattern runs the test with standard ioctl tracing
-options. See [HOWTO_TEST.md](HOWTO_TEST.md) for comprehensive testing
-guidance.
+Use the [ioctl test recipes](#testing-ioctl-decoders) below, then follow
+the shared [registration checklist](HOWTO_TEST.md#test-registration).
 
 ### Step 8: Update NEWS
 
@@ -554,18 +516,14 @@ case SUBSYS_WRITE_VALUE:
 
 ## MPERS Considerations
 
-If your ioctl operates on structures whose layout changes between
-personalities (32-bit vs 64-bit), you may need MPERS support.
-
 ### When MPERS Is Needed
 
-MPERS is required when:
-- The structure contains `long`, `size_t`, `time_t`, or pointer types
-- Field offsets or structure size differ between 32-bit and 64-bit ABIs
-- The ioctl is used with compat layer (32-bit processes on 64-bit kernel)
-
-Common examples: structures with `struct timespec`, `struct timeval`,
-pointers.
+Compare the field offsets and size used by the decoder across
+personalities. A compat ioctl with a fixed layout does not need MPERS
+just because it can run in a compat process. Types such as `long`,
+`time_t`, and pointers are reasons to check, not proof that the
+decoder needs separate builds. See [README-mpers.md](README-mpers.md)
+for layout handling, including the size-only case.
 
 ### Architecture-Dependent Ioctl Numbers
 
@@ -649,9 +607,9 @@ Example pattern:
 ```c
 case 'k':
 	if (_IOC_DIR(code) == _IOC_WRITE && _IOC_NR(code) == 0) {
-		tprints_arg_begin("SPI_IOC_MESSAGE");
+		tprints_fn_begin("SPI_IOC_MESSAGE");
 		PRINT_VAL_U(_IOC_SIZE(code));
-		tprint_arg_end();
+		tprint_fn_end();
 		return IOCTL_NUMBER_HANDLED;
 	}
 	return IOCTL_NUMBER_UNKNOWN;
@@ -704,8 +662,10 @@ success), use syscall injection:
 int
 main(int argc, char *argv[])
 {
-	/* First two args are injection start index and return value */
-	if (argc < 3)
+	/* The runner first probes the fixture without arguments. */
+	if (argc == 1)
+		return 1;
+	if (argc != 3)
 		error_msg_and_fail("Usage: %s INJECT_START INJECT_RETVAL",
 		                   argv[0]);
 
