@@ -483,8 +483,9 @@ example with `DECL_NETLINK_DIAG_DECODER` macro.
 
 ### Generic Netlink Family Dispatch
 
-For NETLINK_GENERIC, dispatch is based on dynamically-assigned generic
-netlink family IDs:
+For NETLINK_GENERIC, most family IDs are dynamically assigned. Resolve
+those IDs by family name before dispatching. The controller is the
+exception: `decode_netlink_generic()` dispatches it using `GENL_ID_CTRL`.
 
 ```c
 #include "netlink_generic.h"
@@ -492,7 +493,7 @@ netlink family IDs:
 DECL_NETLINK_GENERIC_DECODER(decode_your_genl_family);
 
 /* Entry in genl_decoders[]: */
-	{ "your_family_name", decode_your_genl_family, 0 },
+	{ .family = "your_family_name", .decoder = decode_your_genl_family },
 ```
 
 A Generic Netlink family callback returns `false` without printing anything
@@ -503,9 +504,15 @@ attributes. Use the current message's `flags`, not syscall
 direction, to distinguish requests from replies when the command spaces
 differ.
 
-Strace takes a snapshot of the Generic Netlink family registry on first
-use. A family registered later may not get its decoder, and reusing a
-family ID can leave the old name and decoder associated with that ID.
+The `message_complete` argument indicates whether all bytes declared by
+`nlmsg_len` are available, not counting alignment padding between messages.
+Use it when decoding a field depends on attributes elsewhere in the
+message that might be missing from a truncated buffer.
+
+For families other than `nlctrl`, strace takes a snapshot of the Generic
+Netlink family registry on first use. A family registered later may not
+get its name or decoder, and reusing a family ID can leave the old name
+and decoder associated with that ID.
 
 See `src/netlink_generic.c`, `src/netlink_nlctrl.c`, and
 `src/netlink_generic.h` for real examples with
@@ -543,22 +550,22 @@ The framework will hex-dump the payload.
 ## Decoding Netlink Attributes
 
 Many netlink protocols use TLV-encoded attributes (`struct nlattr`).
-The `decode_nlattr()` function in `src/nlattr.c` provides the decoding
-engine.
+The `decode_nlattr()` inline wrapper in `src/nlattr.h` calls the decoding
+engine in `src/nlattr.c`.
 
 ### decode_nlattr() Usage
 
 **Signature:**
 
 ```c
-void decode_nlattr(struct tcb *tcp,
-                   kernel_ulong_t addr,
-                   unsigned int len,
-                   const struct xlat *table,
-                   const char *dflt,
-                   const nla_decoder_t *decoders,
-                   unsigned int size,
-                   const void *opaque_data);
+static inline void decode_nlattr(struct tcb *tcp,
+                                 kernel_ulong_t addr,
+                                 unsigned int len,
+                                 const struct xlat *table,
+                                 const char *dflt,
+                                 const nla_decoder_t *decoders,
+                                 unsigned int size,
+                                 const void *opaque_data);
 ```
 
 **Parameters:**
@@ -590,6 +597,34 @@ decode_nlattr(tcp, addr, len,
 The `decoders` array is indexed by `(nla->nla_type & NLA_TYPE_MASK)`.
 If a decoder returns `false` or is `NULL`, the attribute data is
 hex-dumped.
+
+### Requiring Complete Attribute Payloads
+
+By default, an attribute decoder receives only the bytes available in
+the current sequence. If it requires the entire declared payload, use
+`decode_nlattr_with_complete_types()` and append
+`ARRSZ_PAIR(complete_types)` after `opaque_data`, where `complete_types`
+is an array of `unsigned int` attribute IDs without the `NLA_F_*` flags.
+
+For listed types whose `nla_len` exceeds the bytes remaining in the
+sequence, strace prints the original header and hex-dumps the available
+payload without calling the decoder. Missing alignment padding does not
+make a payload incomplete. Keep width checks in the decoder to reject
+complete payloads of unsupported sizes. For a nested attribute, opt in
+at the level where its own header is decoded, not at the parent level.
+
+### Looking Ahead Before Printing Attributes
+
+Use `next_nlattr()` when a field depends on an attribute that might
+appear later. It scans attribute headers without printing, with a
+fixed budget independent of output abbreviation. An attribute's
+declared payload must fit in the sequence, but the caller still needs
+to fetch any payload it uses.
+
+Distinguish a malformed tail (`NLA_SCAN_TAIL`) from a clean end
+(`NLA_SCAN_END`). The caller can accept a malformed tail if its
+protocol ignores one; a read failure or exhausted budget does not
+establish what a later attribute contains.
 
 ### Writing Custom Attribute Decoders
 

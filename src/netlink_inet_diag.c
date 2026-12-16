@@ -20,6 +20,12 @@
 #include <linux/tcp.h>
 #include <linux/tls.h>
 
+#ifndef AF_SMC
+# define XLAT_MACROS_ONLY
+# include "xlat/addrfams.h"
+# undef XLAT_MACROS_ONLY
+#endif
+
 #include "xlat/inet_diag_attrs.h"
 #include "xlat/inet_diag_bpf_storage_attrs.h"
 #include "xlat/inet_diag_bpf_storages_attrs.h"
@@ -48,9 +54,16 @@ print_inet_diag_sockid(const struct inet_diag_sockid *id, const uint8_t family)
 	tprint_struct_next();
 	PRINT_FIELD_NET_PORT(*id, idiag_dport);
 	tprint_struct_next();
-	PRINT_FIELD_INET_ADDR(*id, idiag_src, family);
-	tprint_struct_next();
-	PRINT_FIELD_INET_ADDR(*id, idiag_dst, family);
+	if (family == AF_SMC) {
+		/* The diagnostic message does not distinguish SMC from SMC6. */
+		PRINT_FIELD_HEX_ARRAY(*id, idiag_src);
+		tprint_struct_next();
+		PRINT_FIELD_HEX_ARRAY(*id, idiag_dst);
+	} else {
+		PRINT_FIELD_INET_ADDR(*id, idiag_src, family);
+		tprint_struct_next();
+		PRINT_FIELD_INET_ADDR(*id, idiag_dst, family);
+	}
 	tprint_struct_next();
 	PRINT_FIELD_IFINDEX(*id, idiag_if);
 	tprint_struct_next();
@@ -65,10 +78,6 @@ decode_inet_diag_hostcond(struct tcb *const tcp,
 {
 	struct inet_diag_hostcond cond;
 
-	if (len < sizeof(cond)) {
-		printstr_ex(tcp, addr, len, QUOTE_FORCE_HEX);
-		return;
-	}
 	if (umove_or_printaddr(tcp, addr, &cond))
 		return;
 
@@ -77,7 +86,8 @@ decode_inet_diag_hostcond(struct tcb *const tcp,
 	tprint_struct_next();
 	PRINT_FIELD_U(cond, prefix_len);
 	tprint_struct_next();
-	PRINT_FIELD_U(cond, port);
+	/* The bytecode executor uses -1 as a wildcard. */
+	PRINT_FIELD_D(cond, port);
 
 	if (len > sizeof(cond)) {
 		tprint_struct_next();
@@ -101,14 +111,11 @@ print_inet_diag_bc_op(const struct inet_diag_bc_op *const op)
 
 static void
 decode_inet_diag_markcond(struct tcb *const tcp,
-			  const kernel_ulong_t addr,
-			  const unsigned int len)
+			  const kernel_ulong_t addr)
 {
 	struct inet_diag_markcond markcond;
 
-	if (len < sizeof(markcond))
-		printstr_ex(tcp, addr, len, QUOTE_FORCE_HEX);
-	else if (!umove_or_printaddr(tcp, addr, &markcond)) {
+	if (!umove_or_printaddr(tcp, addr, &markcond)) {
 		tprint_struct_begin();
 		PRINT_FIELD_U(markcond, mark);
 		tprint_struct_next();
@@ -131,26 +138,48 @@ decode_bytecode_data(struct tcb *const tcp,
 	case INET_DIAG_BC_DEV_COND: {
 		uint32_t ifindex;
 
-		if (len < sizeof(ifindex))
-			printstr_ex(tcp, addr, len, QUOTE_FORCE_HEX);
-		else if (!umove_or_printaddr(tcp, addr, &ifindex))
+		if (!umove_or_printaddr(tcp, addr, &ifindex))
 			print_ifindex(ifindex);
 		break;
 	}
 	case INET_DIAG_BC_S_GE:
 	case INET_DIAG_BC_S_LE:
+	case INET_DIAG_BC_S_EQ:
 	case INET_DIAG_BC_D_GE:
-	case INET_DIAG_BC_D_LE: {
+	case INET_DIAG_BC_D_LE:
+	case INET_DIAG_BC_D_EQ: {
+		/* The executor reads the port from op[1].no. */
 		struct inet_diag_bc_op op;
 
-		if (len < sizeof(op))
-			printstr_ex(tcp, addr, len, QUOTE_FORCE_HEX);
-		else if (!umove_or_printaddr(tcp, addr, &op))
-			print_inet_diag_bc_op(&op);
+		if (umove_or_printaddr(tcp, addr, &op))
+			break;
+		if (op.code || op.yes) {
+			/* Keep nonzero unused bytes without treating them as
+			 * an opcode or branch offset.
+			 */
+			const struct {
+				uint16_t port;
+				uint8_t unused[2];
+			} operand = {
+				.port = op.no,
+				.unused = { op.code, op.yes },
+			};
+
+			tprint_struct_begin();
+			PRINT_FIELD_U(operand, port);
+			tprint_struct_next();
+			PRINT_FIELD_HEX_ARRAY(operand, unused);
+			tprint_struct_end();
+		} else {
+			PRINT_VAL_U(op.no);
+		}
 		break;
 	}
 	case INET_DIAG_BC_MARK_COND:
-		decode_inet_diag_markcond(tcp, addr, len);
+		decode_inet_diag_markcond(tcp, addr);
+		break;
+	case INET_DIAG_BC_CGROUP_COND:
+		decode_nla_u64(tcp, addr, len, NULL);
 		break;
 	case INET_DIAG_BC_AUTO:
 	case INET_DIAG_BC_JMP:
@@ -162,9 +191,71 @@ decode_bytecode_data(struct tcb *const tcp,
 }
 
 static bool
+inet_diag_bc_span_valid(struct tcb *tcp, kernel_ulong_t addr,
+			unsigned int len, const struct inet_diag_bc_op *op,
+			unsigned int *min_operand_len)
+{
+	if (op->yes < sizeof(*op) || op->yes > len || (op->yes & 3)
+	    || addr + op->yes <= addr)
+		return false;
+
+	/* As in inet_diag_bc_audit(), yes must span the entire operand. */
+	const unsigned int operand_len = op->yes - sizeof(*op);
+	switch (op->code) {
+	case INET_DIAG_BC_S_GE:
+	case INET_DIAG_BC_S_LE:
+	case INET_DIAG_BC_S_EQ:
+	case INET_DIAG_BC_D_GE:
+	case INET_DIAG_BC_D_LE:
+	case INET_DIAG_BC_D_EQ:
+		*min_operand_len = sizeof(*op);
+		break;
+	case INET_DIAG_BC_DEV_COND:
+		*min_operand_len = sizeof(uint32_t);
+		break;
+	case INET_DIAG_BC_MARK_COND:
+		*min_operand_len = sizeof(struct inet_diag_markcond);
+		break;
+	case INET_DIAG_BC_CGROUP_COND:
+		*min_operand_len = sizeof(uint64_t);
+		break;
+	case INET_DIAG_BC_S_COND:
+	case INET_DIAG_BC_D_COND: {
+		const size_t fixed_len = sizeof(struct inet_diag_hostcond);
+		uint8_t family;
+
+		if (operand_len < fixed_len
+		    || umove(tcp, addr + sizeof(*op)
+				  + offsetof(struct inet_diag_hostcond, family),
+			     &family))
+			return false;
+		switch (family) {
+		case AF_UNSPEC:
+			*min_operand_len = fixed_len;
+			break;
+		case AF_INET:
+			*min_operand_len = fixed_len + sizeof(struct in_addr);
+			break;
+		case AF_INET6:
+			*min_operand_len = fixed_len + sizeof(struct in6_addr);
+			break;
+		default:
+			return false;
+		}
+		break;
+	}
+	default:
+		*min_operand_len = 0;
+		break;
+	}
+
+	return operand_len >= *min_operand_len;
+}
+
+static bool
 decode_inet_diag_bc_op(struct tcb *const tcp,
-		       const kernel_ulong_t addr,
-		       const unsigned int len,
+		       kernel_ulong_t addr,
+		       unsigned int len,
 		       const void *const opaque_data)
 {
 	struct inet_diag_bc_op op;
@@ -174,23 +265,129 @@ decode_inet_diag_bc_op(struct tcb *const tcp,
 	if (umove_or_printaddr(tcp, addr, &op))
 		return true;
 
-	print_inet_diag_bc_op(&op);
+	unsigned int min_operand_len;
+	bool valid_span = inet_diag_bc_span_valid(tcp, addr, len, &op,
+						 &min_operand_len);
+	const bool array = valid_span && op.yes < len;
+	if (array)
+		tprint_array_begin();
+	unsigned int i = 0;
+	while (len) {
+		if (i) {
+			tprint_array_next();
+			if (sequence_truncation_needed(tcp, i + 1)) {
+				tprint_more_data_follows();
+				break;
+			}
+			if (len < sizeof(op)) {
+				tprint_object_begin();
+				printstr_ex(tcp, addr, len, QUOTE_FORCE_HEX);
+				tprint_object_end();
+				break;
+			}
+			if (!tfetch_obj(tcp, addr, &op)) {
+				tprint_array_element_fetch_failed(addr);
+				break;
+			}
+			valid_span =
+				inet_diag_bc_span_valid(tcp, addr, len, &op,
+							&min_operand_len);
+		}
+		if (array)
+			tprint_object_begin();
+		++i;
 
-	if (len > sizeof(op)) {
-		tprint_array_element_next();
-		decode_bytecode_data(tcp, addr + sizeof(op),
-				     len - sizeof(op), op.code);
+		const unsigned int size = valid_span ? op.yes : len;
+		const bool has_operand = size > sizeof(op);
+		if (array && has_operand) {
+			tprint_array_begin();
+			tprint_object_begin();
+		}
+		print_inet_diag_bc_op(&op);
+		if (has_operand) {
+			tprint_array_element_next();
+			const unsigned int operand_size = size - sizeof(op);
+			/*
+			 * A host condition need not have four-byte C alignment
+			 * (e.g. on m68k), but its instruction span always does.
+			 * Leave alignment padding out of the decoded operand.
+			 */
+			if (valid_span
+			    && operand_size == NLA_ALIGN(min_operand_len))
+				decode_bytecode_data(tcp, addr + sizeof(op),
+						     min_operand_len, op.code);
+			else
+				printstr_ex(tcp, addr + sizeof(op),
+					    operand_size, QUOTE_FORCE_HEX);
+		}
+		if (array && has_operand) {
+			tprint_object_end();
+			tprint_array_end();
+		}
+		if (array)
+			tprint_object_end();
+		if (!valid_span)
+			break;
+		addr += size;
+		len -= size;
 	}
+	if (array)
+		tprint_array_end();
 
 	return true;
+}
+
+static uint32_t
+inet_diag_request_protocol(struct tcb *tcp, uint32_t protocol,
+			   kernel_ulong_t addr, unsigned int len)
+{
+	struct nla_scan scan = { .addr = addr, .len = len };
+	struct nlattr nla;
+	kernel_ulong_t payload;
+	enum nla_scan_result result;
+
+	while ((result = next_nlattr(tcp, &scan, &nla, &payload))
+	       == NLA_SCAN_ATTR) {
+		if ((nla.nla_type & NLA_TYPE_MASK) != INET_DIAG_REQ_PROTOCOL)
+			continue;
+		/* The kernel keeps the last protocol attribute. */
+		if (nla.nla_len != NLA_HDRLEN + sizeof(uint32_t)
+		    || umove(tcp, payload, &protocol))
+			return UINT32_MAX;
+	}
+	/* inet_diag_parse_attrs() ignores an unparseable tail. */
+	return result == NLA_SCAN_END || result == NLA_SCAN_TAIL
+	       ? protocol : UINT32_MAX;
+}
+
+static
+DECL_NLA(inet_diag_req_protocol)
+{
+	/* inet_diag_parse_attrs() requires exactly one u32. */
+	return len == sizeof(uint32_t)
+	       && decode_nla_ip_proto(tcp, addr, len, NULL);
 }
 
 static const nla_decoder_t inet_diag_req_nla_decoders[] = {
 	[INET_DIAG_REQ_NONE]		= NULL,
 	[INET_DIAG_REQ_BYTECODE]	= decode_inet_diag_bc_op,
 	[INET_DIAG_REQ_SK_BPF_STORAGES]	= NULL, /* no payload */
-	[INET_DIAG_REQ_PROTOCOL]	= decode_nla_ip_proto,
+	[INET_DIAG_REQ_PROTOCOL]	= decode_nla_inet_diag_req_protocol,
 };
+
+static void
+decode_inet_diag_req_attrs(struct tcb *tcp, kernel_ulong_t addr,
+			   unsigned int len)
+{
+	static const unsigned int complete_types[] = {
+		INET_DIAG_REQ_BYTECODE, INET_DIAG_REQ_PROTOCOL,
+	};
+
+	decode_nlattr_with_complete_types(tcp, addr, len, inet_diag_req_attrs,
+					 "INET_DIAG_REQ_???",
+					 ARRSZ_PAIR(inet_diag_req_nla_decoders),
+					 NULL, ARRSZ_PAIR(complete_types));
+}
 
 static void
 decode_inet_diag_req_compat(struct tcb *const tcp,
@@ -235,10 +432,7 @@ decode_inet_diag_req_compat(struct tcb *const tcp,
 	offset = NLMSG_ALIGN(sizeof(req));
 	if (decode_nla && len > offset) {
 		tprint_array_element_next();
-		decode_nlattr(tcp, addr + offset, len - offset,
-			      inet_diag_req_attrs, "INET_DIAG_REQ_???",
-			      inet_diag_req_nla_decoders,
-			      ARRAY_SIZE(inet_diag_req_nla_decoders), NULL);
+		decode_inet_diag_req_attrs(tcp, addr + offset, len - offset);
 	}
 }
 
@@ -249,7 +443,8 @@ decode_inet_diag_req_v2(struct tcb *const tcp,
 			const kernel_ulong_t addr,
 			const unsigned int len)
 {
-	struct inet_diag_req_v2 req = { .sdiag_family = family };
+	/* Raw requests store the underlying protocol in the v2 pad byte. */
+	struct inet_diag_req_raw req = { .sdiag_family = family };
 	size_t offset = sizeof(req.sdiag_family);
 	bool decode_nla = false;
 
@@ -268,6 +463,24 @@ decode_inet_diag_req_v2(struct tcb *const tcp,
 					  inet_diag_extended_flags,
 					  "1<<INET_DIAG_\?\?\?-1");
 			tprint_struct_next();
+			const unsigned int hdrlen = NLMSG_ALIGN(sizeof(req));
+			/* Raw dumps ignore the underlying protocol byte. */
+			const bool is_exact =
+				nlmsghdr->nlmsg_type == SOCK_DESTROY
+				|| (nlmsghdr->nlmsg_type == SOCK_DIAG_BY_FAMILY
+				    && !(nlmsghdr->nlmsg_flags & NLM_F_DUMP));
+			/* A truncated message may hide a protocol override. */
+			if (is_exact
+			    && len == nlmsghdr->nlmsg_len - NLMSG_HDRLEN
+			    && inet_diag_request_protocol(tcp,
+							  req.sdiag_protocol,
+							  addr + hdrlen,
+							  len - hdrlen)
+			       == IPPROTO_RAW) {
+				PRINT_FIELD_XVAL(req, sdiag_raw_protocol,
+						 inet_protocols, "IPPROTO_???");
+				tprint_struct_next();
+			}
 			PRINT_FIELD_FLAGS(req, idiag_states,
 					  tcp_state_flags, "1<<TCP_???");
 			tprint_struct_next();
@@ -282,10 +495,7 @@ decode_inet_diag_req_v2(struct tcb *const tcp,
 	offset = NLMSG_ALIGN(sizeof(req));
 	if (decode_nla && len > offset) {
 		tprint_array_element_next();
-		decode_nlattr(tcp, addr + offset, len - offset,
-			      inet_diag_req_attrs, "INET_DIAG_REQ_???",
-			      inet_diag_req_nla_decoders,
-			      ARRAY_SIZE(inet_diag_req_nla_decoders), NULL);
+		decode_inet_diag_req_attrs(tcp, addr + offset, len - offset);
 	}
 }
 
@@ -657,7 +867,7 @@ static const nla_decoder_t diag_bpf_storage_nla_decoders[] = {
 	[SK_DIAG_BPF_STORAGE_NONE]	= NULL,
 	[SK_DIAG_BPF_STORAGE_PAD]	= NULL,
 	[SK_DIAG_BPF_STORAGE_MAP_ID]	= decode_nla_u32,
-	[SK_DIAG_BPF_STORAGE_MAP_VALUE]	= decode_nla_xint,
+	[SK_DIAG_BPF_STORAGE_MAP_VALUE]	= NULL, /* opaque map value bytes */
 };
 
 static bool

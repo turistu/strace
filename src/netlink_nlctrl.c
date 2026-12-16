@@ -27,7 +27,6 @@
 #include "xlat/genl_ctrl_attr_policy.h"
 #include "xlat/genl_devlink_cmd.h"
 #include "xlat/genl_ethtool_msg_send.h"
-#include "xlat/genl_ethtool_msg_recv.h"
 #include "xlat/genl_ioam6_cmd.h"
 #include "xlat/genl_mptcp_pm_cmd.h"
 #include "xlat/genl_netdev_cmd.h"
@@ -37,85 +36,108 @@
 #include "xlat/genl_tcp_metrics_cmd.h"
 #include "xlat/genl_thermal_cmd.h"
 
-#define ARG_PAIR(arg) { arg, arg }
-static const struct {
+/* CTRL_ATTR_OP_ID names operations from the request command space. */
+static const struct ctrl_family {
 	const char *family;
-	const struct xlat *cmd[2];
+	const struct xlat *cmd;
 	const char *dflt;
 } family_names[] = {
 	{
 		"nlctrl",
-		ARG_PAIR(genl_ctrl_cmd),
+		genl_ctrl_cmd,
 		"CTRL_CMD_???"
 	}, {
 		DEVLINK_GENL_NAME,
-		ARG_PAIR(genl_devlink_cmd),
+		genl_devlink_cmd,
 		"DEVLINK_CMD_???"
 	}, {
 		ETHTOOL_GENL_NAME,
-		{ genl_ethtool_msg_send, genl_ethtool_msg_recv },
+		genl_ethtool_msg_send,
 		"ETHTOOL_MSG_???"
 	}, {
 		IOAM6_GENL_NAME,
-		ARG_PAIR(genl_ioam6_cmd),
+		genl_ioam6_cmd,
 		"IOAM6_CMD_???"
 	}, {
 		MPTCP_PM_NAME,
-		ARG_PAIR(genl_mptcp_pm_cmd),
+		genl_mptcp_pm_cmd,
 		"MPTCP_PM_CMD_???"
 	}, {
 		NETDEV_FAMILY_NAME,
-		ARG_PAIR(genl_netdev_cmd),
+		genl_netdev_cmd,
 		"NETDEV_CMD_???"
 	}, {
 		NL80211_GENL_NAME,
-		ARG_PAIR(genl_nl80211_cmd),
+		genl_nl80211_cmd,
 		"NL80211_CMD_???"
 	}, {
 		SEG6_GENL_NAME,
-		ARG_PAIR(genl_seg6_cmd),
+		genl_seg6_cmd,
 		"SEG6_CMD_???"
 	}, {
 		TASKSTATS_GENL_NAME,
-		ARG_PAIR(genl_taskstats_cmd),
+		genl_taskstats_cmd,
 		"TASKSTATS_CMD_???"
 	}, {
 		TCP_METRICS_GENL_NAME,
-		ARG_PAIR(genl_tcp_metrics_cmd),
+		genl_tcp_metrics_cmd,
 		"TCP_METRICS_CMD_???"
 	}, {
 		THERMAL_GENL_FAMILY_NAME,
-		ARG_PAIR(genl_thermal_cmd),
+		genl_thermal_cmd,
 		"THERMAL_GENL_CMD_???"
 	},
 };
-#undef ARG_PAIR
 
-static
-DECL_NLA(ctrl_attr_family_name)
+static const struct ctrl_family *
+find_ctrl_family(struct tcb *tcp, kernel_ulong_t addr, unsigned int len)
 {
-	char name[GENL_NAMSIZ];
+	const struct ctrl_family *family = NULL;
+	struct nla_scan scan = { .addr = addr, .len = len };
+	struct nlattr nla;
+	kernel_ulong_t payload;
+	enum nla_scan_result result;
 
-	if (len <= sizeof(name) && umoven(tcp, addr, len, name) == 0) {
-		unsigned int *idx = (void *) opaque_data;
-		for (unsigned int i = 0; i < ARRAY_SIZE(family_names); ++i) {
-			if (strncmp(name, family_names[i].family, len) == 0) {
-				*idx = i;
+	while ((result = next_nlattr(tcp, &scan, &nla, &payload))
+	       == NLA_SCAN_ATTR) {
+		if ((nla.nla_type & NLA_TYPE_MASK) != CTRL_ATTR_FAMILY_NAME)
+			continue;
+
+		char name[GENL_NAMSIZ];
+		const unsigned int size = nla.nla_len - NLA_HDRLEN;
+		if (!size || size > sizeof(name)
+		    || umoven(tcp, payload, size, name))
+			return NULL;
+
+		const struct ctrl_family *match = NULL;
+		for (size_t i = 0; i < ARRAY_SIZE(family_names); ++i) {
+			const char *known = family_names[i].family;
+			if (size == strlen(known) + 1
+			    && !memcmp(name, known, size)) {
+				match = &family_names[i];
 				break;
 			}
 		}
+		if (!match || (family && family != match))
+			return NULL;
+		family = match;
 	}
 
-	return decode_nla_str(tcp, addr, len, NULL);
+	return result == NLA_SCAN_END ? family : NULL;
 }
 
 static
 DECL_NLA(ctrl_attr_op_id)
 {
-	const unsigned int *idx = opaque_data;
+	const struct ctrl_family *family = opaque_data;
+	if (len != sizeof(uint32_t))
+		return false;
+	if (!family)
+		return decode_nla_u32(tcp, addr, len, NULL);
+
 	struct decode_nla_xlat_opts opts = {
-		.xlat = family_names[*idx].cmd[!entering(tcp)],
-		.dflt = family_names[*idx].dflt,
+		.xlat = family->cmd,
+		.dflt = family->dflt,
 		.size = 4,
 	};
 
@@ -143,9 +165,12 @@ DECL_NLA(ctrl_attr_op_item)
 		[CTRL_ATTR_OP_FLAGS] = decode_nla_ctrl_attr_op_flags,
 	};
 
-	decode_nlattr(tcp, addr, len,
-		      genl_ctrl_attr_op, "CTRL_ATTR_OP_???",
-		      ARRSZ_PAIR(decoders), opaque_data);
+	static const unsigned int complete_types[] = { CTRL_ATTR_OP_ID };
+
+	decode_nlattr_with_complete_types(tcp, addr, len, genl_ctrl_attr_op,
+					 "CTRL_ATTR_OP_???",
+					 ARRSZ_PAIR(decoders), opaque_data,
+					 ARRSZ_PAIR(complete_types));
 	return true;
 }
 
@@ -227,7 +252,7 @@ DECL_NETLINK_GENERIC_DECODER(decode_nlctrl)
 		static const nla_decoder_t decoders[] = {
 			[CTRL_ATTR_UNSPEC] = NULL,
 			[CTRL_ATTR_FAMILY_ID] = decode_nla_x16,
-			[CTRL_ATTR_FAMILY_NAME] = decode_nla_ctrl_attr_family_name,
+			[CTRL_ATTR_FAMILY_NAME] = decode_nla_str,
 			[CTRL_ATTR_VERSION] = decode_nla_u32,
 			[CTRL_ATTR_HDRSIZE] = decode_nla_u32,
 			[CTRL_ATTR_MAXATTR] = decode_nla_u32,
@@ -238,11 +263,13 @@ DECL_NETLINK_GENERIC_DECODER(decode_nlctrl)
 			[CTRL_ATTR_OP] = decode_nla_u32,
 		};
 
-		unsigned int family_names_idx = 0;
+		/* A missing tail may contain a conflicting family name. */
+		const struct ctrl_family *family = message_complete
+			? find_ctrl_family(tcp, addr, len) : NULL;
 
 		tprint_array_element_next();
 		decode_nlattr(tcp, addr, len, genl_ctrl_attr, "CTRL_ATTR_???",
-			      ARRSZ_PAIR(decoders), &family_names_idx);
+			      ARRSZ_PAIR(decoders), family);
 	}
 	return true;
 }

@@ -26,6 +26,7 @@ Noteworthy changes in release ?.? (????-??-??)
   * Implemented decoding of the IFLA_PACING_OFFLOAD Netlink attribute.
   * Implemented decoding of link-layer multicast addresses in AF_PACKET
     RTM_GETMULTICAST messages.
+  * Netlink diagnostics now list multicast group IDs directly.
   * Implemented decoding of extended io_uring registered buffer updates.
   * Updated decoding of struct perf_event_attr.
   * Implemented decoding of BPF_PROG_STREAM_OPEN.
@@ -39,6 +40,24 @@ Noteworthy changes in release ?.? (????-??-??)
 * Bug fixes
   * Fixed decoding of Netlink messages split across multiple iovec buffers.
   * Fixed decoding of Netlink extended ACK attributes after a padded request.
+  * Corrected printing of Netlink port IDs as unsigned values without PID
+    namespace translation.
+  * Corrected decoding of lookup ports, expiry values, and multicast
+    source and destination addresses in Netlink route messages.
+  * Fixed decoding of malformed Netlink multipath routes.
+  * Corrected decoding of link namespace IDs and routing protocol names
+    in Netlink neighbor messages.
+  * Corrected decoding of pacing horizons, nexthop packet counters, and
+    devlink port handles in Netlink messages.
+  * Traffic-control Netlink messages now show both flag values and selectors.
+  * Corrected decoding of INET diagnostic bytecode and protocol overrides.
+    Raw socket lookups and destroy requests now show the underlying protocol.
+  * INET diagnostic replies now show BPF storage values as raw bytes, and
+    SMC diagnostics no longer truncate socket addresses.
+  * Generic Netlink controller messages are decoded even when other family
+    names are unavailable.
+    Advertised operations now use the correct command names regardless of
+    attribute order.
   * Fixed a tracing failure during process termination caused by mistaking
     an unavailable signal-delivery-stop for a group-stop.
   * Fixed -yy PTY endpoint annotations for file descriptors belonging to another

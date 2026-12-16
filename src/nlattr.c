@@ -21,6 +21,38 @@
 #include "xlat/nl_policy_byte_order.h"
 #include "xlat/nl_policy_type_attr.h"
 
+enum nla_scan_result
+next_nlattr(struct tcb *tcp, struct nla_scan *scan, struct nlattr *nla,
+	    kernel_ulong_t *payload)
+{
+	if (!scan->len)
+		return NLA_SCAN_END;
+	if (scan->len < NLA_HDRLEN)
+		return NLA_SCAN_TAIL;
+
+	/* Bound the extra scan independently of output abbreviation. */
+	if (scan->count >= 256)
+		return NLA_SCAN_LIMIT;
+
+	const kernel_ulong_t addr = scan->addr;
+	if (addr + NLA_HDRLEN < addr || umove(tcp, addr, nla))
+		return NLA_SCAN_UNREADABLE;
+	if (nla->nla_len < NLA_HDRLEN || nla->nla_len > scan->len)
+		return NLA_SCAN_TAIL;
+
+	/* A final attribute need not have all of its alignment padding. */
+	const unsigned int aligned_len = NLA_ALIGN(nla->nla_len);
+	const unsigned int step = MIN(aligned_len, scan->len);
+	if (addr + step < addr)
+		return NLA_SCAN_UNREADABLE;
+
+	*payload = addr + NLA_HDRLEN;
+	scan->addr += step;
+	scan->len -= step;
+	++scan->count;
+	return NLA_SCAN_ATTR;
+}
+
 static bool
 fetch_nlattr(struct tcb *const tcp, struct nlattr *const nlattr,
 	     const kernel_ulong_t addr, const unsigned int len,
@@ -73,6 +105,18 @@ print_nlattr(const struct nlattr *const nla,
 	tprint_struct_end();
 }
 
+static bool
+nla_requires_complete_payload(const unsigned int type,
+			      const unsigned int *const complete_types,
+			      const unsigned int ncomplete_types)
+{
+	for (unsigned int i = 0; i < ncomplete_types; ++i) {
+		if (complete_types[i] == type)
+			return true;
+	}
+	return false;
+}
+
 static void
 decode_nlattr_with_data(struct tcb *const tcp,
 			const struct nlattr *const nla,
@@ -82,7 +126,9 @@ decode_nlattr_with_data(struct tcb *const tcp,
 			const char *const dflt,
 			const nla_decoder_t *const decoders,
 			const unsigned int size,
-			const void *const opaque_data)
+			const void *const opaque_data,
+			const unsigned int *const complete_types,
+			const unsigned int ncomplete_types)
 {
 	const unsigned int nla_len = MIN(nla->nla_len, len);
 	const bool use_type = (size != -1U);
@@ -95,11 +141,14 @@ decode_nlattr_with_data(struct tcb *const tcp,
 	print_nlattr(nla, table, dflt);
 
 	if (nla_len > NLA_HDRLEN) {
-		const unsigned int idx =
-			(use_type && size) ? nla->nla_type & NLA_TYPE_MASK : 0;
+		const unsigned int type = nla->nla_type & NLA_TYPE_MASK;
+		const unsigned int idx = (use_type && size) ? type : 0;
 
 		tprint_array_element_next();
 		if (!decoders
+		    || (nla->nla_len > len
+			&& nla_requires_complete_payload(type, complete_types,
+							 ncomplete_types))
 		    || (use_type && size && idx >= size)
 		    || !decoders[idx]
 		    || !decoders[idx](
@@ -116,14 +165,16 @@ decode_nlattr_with_data(struct tcb *const tcp,
 }
 
 void
-decode_nlattr(struct tcb *const tcp,
-	      kernel_ulong_t addr,
-	      unsigned int len,
-	      const struct xlat *const table,
-	      const char *const dflt,
-	      const nla_decoder_t *const decoders,
-	      const unsigned int size,
-	      const void *const opaque_data)
+decode_nlattr_with_complete_types(struct tcb *const tcp,
+				  kernel_ulong_t addr,
+				  unsigned int len,
+				  const struct xlat *const table,
+				  const char *const dflt,
+				  const nla_decoder_t *const decoders,
+				  const unsigned int size,
+				  const void *const opaque_data,
+				  const unsigned int *const complete_types,
+				  const unsigned int ncomplete_types)
 {
 	struct nlattr nla;
 	bool is_array = false;
@@ -163,7 +214,8 @@ decode_nlattr(struct tcb *const tcp,
 		if (is_array)
 			tprint_object_begin();
 		decode_nlattr_with_data(tcp, &nla, addr, len, table, dflt,
-					decoders, size, opaque_data);
+					decoders, size, opaque_data,
+					complete_types, ncomplete_types);
 		if (is_array)
 			tprint_object_end();
 
@@ -439,6 +491,25 @@ DECL_NLA(flags)
 	return true;
 }
 
+DECL_NLA(bitfield32)
+{
+	const struct decode_nla_xlat_opts *const opts = opaque_data;
+	struct nla_bitfield32 bf;
+
+	if (len != sizeof(bf))
+		return false;
+	if (umove_or_printaddr(tcp, addr, &bf))
+		return true;
+
+	tprint_struct_begin();
+	PRINT_FIELD_FLAGS(bf, value, opts->xlat, opts->dflt);
+	tprint_struct_next();
+	/* The selector distinguishes cleared bits from ignored bits. */
+	PRINT_FIELD_FLAGS(bf, selector, opts->xlat, opts->dflt);
+	tprint_struct_end();
+	return true;
+}
+
 void
 decode_nla_af_spec(struct tcb *const tcp,
 		   const kernel_ulong_t addr,
@@ -540,19 +611,15 @@ DECODE_NLA_INTEGER(s16, int16_t, PRINT_VAL_D)
 DECODE_NLA_INTEGER(s32, int32_t, PRINT_VAL_D)
 DECODE_NLA_INTEGER(s64, int64_t, PRINT_VAL_D)
 
-DECL_NLA(xint)
+DECL_NLA(uint)
 {
-	nla_decoder_t f = NULL;
-
+	/* nla_put_uint() emits a u32 when the value fits, otherwise a u64. */
 	switch (len) {
-	case sizeof(uint8_t):  f = decode_nla_x8;  break;
-	case sizeof(uint16_t): f = decode_nla_x16; break;
-	case sizeof(uint32_t): f = decode_nla_x32; break;
-	case sizeof(uint64_t): f = decode_nla_x64; break;
+	case sizeof(uint32_t):
+		return decode_nla_u32(tcp, addr, len, opaque_data);
+	case sizeof(uint64_t):
+		return decode_nla_u64(tcp, addr, len, opaque_data);
+	default:
+		return false;
 	}
-
-	if (f)
-		return f(tcp, addr, len, opaque_data);
-
-	return false;
 }

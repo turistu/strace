@@ -538,6 +538,7 @@ ipc_shm-Xabbrev
 ipc_shm-Xraw
 ipc_shm-Xverbose
 is_linux_mips_n64
+kallsyms_test
 kcmp
 kcmp-y
 kcmp-y--pidns-translation
@@ -690,6 +691,7 @@ netlink_kobject_uevent
 netlink_netfilter
 netlink_netlink_diag
 netlink_nlctrl
+netlink_nlctrl_recv_ops
 netlink_protocol
 netlink_route
 netlink_selinux
