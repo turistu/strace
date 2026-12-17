@@ -27,6 +27,7 @@ Noteworthy changes in release ?.? (????-??-??)
   * Implemented decoding of link-layer multicast addresses in AF_PACKET
     RTM_GETMULTICAST messages.
   * Netlink diagnostics now list multicast group IDs directly.
+  * Implemented decoding of the Netfilter batch generation ID attribute.
   * Implemented decoding of extended io_uring registered buffer updates.
   * Updated decoding of struct perf_event_attr.
   * Implemented decoding of BPF_PROG_STREAM_OPEN.
@@ -58,6 +59,9 @@ Noteworthy changes in release ?.? (????-??-??)
     names are unavailable.
     Advertised operations now use the correct command names regardless of
     attribute order.
+  * Corrected address decoding in bridge MDB Netlink entries.
+  * Corrected attribute decoding in bridge MDB Netlink requests.
+  * Corrected res_id decoding in nftables Netlink messages and batch headers.
   * Fixed a tracing failure during process termination caused by mistaking
     an unavailable signal-delivery-stop for a group-stop.
   * Fixed -yy PTY endpoint annotations for file descriptors belonging to another
