@@ -35,6 +35,7 @@ fi
 
 names=
 pidns_names=
+matched=
 tmp_output=
 trap '[ -z "$tmp_output" ] || rm -f -- "$tmp_output"' 0
 
@@ -56,7 +57,7 @@ while read -r name arg0 args; do {
 
 	# A generated test may be sourced while another build regenerates it.
 	# Replace the file atomically so the reader keeps its original contents.
-	tmp_output="$output.$$"
+	tmp_output=$(mktemp -- "$output.XXXXXX")
 	case "$arg0" in
 		+*)
 		cat <<-EOF
@@ -105,9 +106,17 @@ while read -r name arg0 args; do {
 		;;
 	esac > "$tmp_output"
 
-	chmod a+x "$tmp_output"
+	# Restore the usual read/write permissions, respecting umask.
+	chmod +rw,a+x -- "$tmp_output"
 	mv -f -- "$tmp_output" "$output"
+	tmp_output=
+	matched=1
 } < /dev/null; done < "$input"
+
+if [ -n "$match" ] && [ -z "$matched" ]; then
+	printf '%s: no test runner named %s in %s\n' "$0" "$match" "$input" >&2
+	exit 1
+fi
 
 if [ -n "$names" ]; then
 	{

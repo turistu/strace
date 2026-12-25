@@ -9,6 +9,7 @@ downstream_package_name: strace
 srpm_build_deps:
   - autoconf
   - automake
+  - gawk
   - libtool
   - make
 
@@ -16,7 +17,9 @@ actions:
   # generate spec file from input file
   post-upstream-clone:
     - ./bootstrap
-    - ./configure --disable-dependency-tracking --enable-Werror --enable-maintainer-mode
+    - >-
+      ./configure --enable-option-checking=fatal --disable-dependency-tracking
+      --enable-gcc-Werror --enable-maintainer-mode
   create-archive:
     - make dist-gzip
     - sh -c "ls ./strace-*.tar.gz"
