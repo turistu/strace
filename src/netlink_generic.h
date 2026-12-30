@@ -18,12 +18,15 @@ genl_decode_name(struct tcb *tcp,			\
 		 uint16_t flags,				\
 		 bool message_complete,			\
 		 kernel_ulong_t addr,			\
-		 unsigned int len)			\
+		 unsigned int len,			\
+		 enum nlmsg_origin origin)		\
 /* End of DECL_NETLINK_GENERIC_DECODER definition. */
 
 extern DECL_NETLINK_GENERIC_DECODER(decode_nlctrl);
 
 extern void print_genl_header(const struct genlmsghdr *,
 			      const struct xlat *, const char *);
+extern void genl_families_update(struct tcb *tcp, uint16_t id,
+				 const char *name, size_t name_len);
 
 #endif /* !STRACE_NETLINK_GENERIC_H */
